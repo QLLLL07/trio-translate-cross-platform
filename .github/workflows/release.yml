@@ -1,0 +1,215 @@
+name: Build and publish releases
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version for this build, for example 1.1.0 (leave empty to use build_info.py)"
+        required: false
+        default: ""
+      release_tag:
+        description: "Formal release tag, for example v1.1.0 (leave empty for the rolling latest channel)"
+        required: false
+        default: ""
+      update_latest:
+        description: "Also refresh the latest channel with this build"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: trio-translate-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ${{ matrix.platform_key }}
+    if: github.ref == 'refs/heads/main'
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform_key: windows-x86_64
+          - os: macos-15
+            platform_key: macos-arm64
+          - os: macos-15-intel
+            platform_key: macos-x86_64
+          - os: ubuntu-22.04
+            platform_key: linux-x86_64
+    env:
+      TRIO_BUILD_COMMIT: ${{ github.sha }}
+      TRIO_BUILD_VERSION: ${{ inputs.version }}
+      TRIO_BUILD_CHANNEL: latest
+      TRIO_BUILD_TAG: ${{ inputs.release_tag || 'latest' }}
+      SOURCE_DATE_EPOCH: "315532800"
+      PYTHONHASHSEED: "0"
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Linux Tk libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tk8.6 tcl8.6 python3-tk
+
+      - name: Verify Tk is available to the build interpreter
+        run: python -c "import tkinter; print('Tk', tkinter.TkVersion)"
+
+      - name: Install build dependencies
+        run: |
+          python -m pip install --disable-pip-version-check -r requirements.txt "pyinstaller==6.11.1"
+
+      - name: Record build version and commit
+        run: python scripts/write_build_info.py --meta build-meta.json
+
+      - name: Build native application
+        run: pyinstaller --noconfirm --clean TrioTranslate.spec
+
+      - name: Prepare macOS app metadata before signing
+        if: runner.os == 'macOS'
+        run: python scripts/package_build.py --prepare-only --platform-key "${{ matrix.platform_key }}" --dist dist
+
+      - name: Optional macOS Developer ID signing and notarization
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          MACOS_NOTARY_APPLE_ID: ${{ secrets.MACOS_NOTARY_APPLE_ID }}
+          MACOS_NOTARY_TEAM_ID: ${{ secrets.MACOS_NOTARY_TEAM_ID }}
+          MACOS_NOTARY_APP_PASSWORD: ${{ secrets.MACOS_NOTARY_APP_PASSWORD }}
+        run: |
+          set -eu
+          if [ -z "${MACOS_CERTIFICATE_P12_BASE64:-}" ] || [ -z "${MACOS_SIGNING_IDENTITY:-}" ]; then
+            echo "Apple Developer ID credentials are not configured; keeping the unsigned build."
+            exit 0
+          fi
+          APP="dist/Trio Translate.app"
+          CERT="$RUNNER_TEMP/trio-signing.p12"
+          KEYCHAIN="$RUNNER_TEMP/trio-signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(python -c 'import secrets; print(secrets.token_hex(16))')"
+          printf '%s' "$MACOS_CERTIFICATE_P12_BASE64" | python -c 'import base64, sys; open(sys.argv[1], "wb").write(base64.b64decode(sys.stdin.buffer.read()))' "$CERT"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$CERT" -P "${MACOS_CERTIFICATE_PASSWORD:-}" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security list-keychain -d user -s "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
+          codesign --force --deep --options runtime --timestamp --sign "$MACOS_SIGNING_IDENTITY" "$APP"
+          if [ -n "${MACOS_NOTARY_APPLE_ID:-}" ] && [ -n "${MACOS_NOTARY_TEAM_ID:-}" ] && [ -n "${MACOS_NOTARY_APP_PASSWORD:-}" ]; then
+            ZIP="$RUNNER_TEMP/TrioTranslate-notarize.zip"
+            ditto -c -k --keepParent "$APP" "$ZIP"
+            xcrun notarytool submit "$ZIP" \
+              --apple-id "$MACOS_NOTARY_APPLE_ID" \
+              --team-id "$MACOS_NOTARY_TEAM_ID" \
+              --password "$MACOS_NOTARY_APP_PASSWORD" --wait
+            xcrun stapler staple "$APP"
+            xcrun stapler validate "$APP"
+          else
+            echo "Developer ID signing succeeded, but notarization credentials are not configured."
+          fi
+          security delete-keychain "$KEYCHAIN" || true
+
+      - name: Package release asset and checksums input
+        run: |
+          python scripts/package_build.py --platform-key "${{ matrix.platform_key }}" --dist dist --output release --meta build-meta.json
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform_key }}
+          path: release
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish latest channel and optional formal release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      FORMAL_TAG: ${{ inputs.release_tag }}
+      UPDATE_LATEST: ${{ github.event_name == 'push' || inputs.update_latest }}
+    steps:
+      - name: Check out release scripts
+        uses: actions/checkout@v4
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Assemble manifest and checksum file
+        run: |
+          set -eu
+          TAG="${FORMAL_TAG:-latest}"
+          python3 scripts/build_manifest.py \
+            --artifacts artifacts \
+            --output release-assets \
+            --release-tag "$TAG" \
+            --expected-commit "$GITHUB_SHA"
+          python3 - release-assets/latest.json >> "$GITHUB_ENV" <<'PY'
+          import json
+          import sys
+          manifest = json.load(open(sys.argv[1], encoding="utf-8"))
+          print(f"BUILD_VERSION={manifest['version']}")
+          print(f"BUILD_COMMIT={manifest['commit']}")
+          PY
+
+      - name: Publish formal release when a tag was requested
+        run: |
+          set -eu
+          if [ -z "${FORMAL_TAG:-}" ]; then
+            exit 0
+          fi
+          if [ "$FORMAL_TAG" = "latest" ]; then
+            echo "release_tag must not be 'latest'; use an explicit version tag such as v1.1.0." >&2
+            exit 1
+          fi
+          if gh release view "$FORMAL_TAG" --repo "$REPO" >/dev/null 2>&1; then
+            echo "Release $FORMAL_TAG already exists; refusing to overwrite a formal release." >&2
+            exit 1
+          fi
+          NOTES="Automated build from main commit ${BUILD_COMMIT} (version ${BUILD_VERSION}). Includes native packages for Windows x86_64, macOS arm64/Intel and Linux x86_64, plus SHA256SUMS.txt and latest.json."
+          gh release create "$FORMAL_TAG" release-assets/* \
+            --repo "$REPO" \
+            --target "$GITHUB_SHA" \
+            --title "Trio Translate ${FORMAL_TAG}" \
+            --notes "$NOTES"
+
+      - name: Refresh the latest release channel
+        run: |
+          set -eu
+          if [ "${UPDATE_LATEST:-false}" != "true" ]; then
+            echo "Skipping latest channel update."
+            exit 0
+          fi
+          if gh release view latest --repo "$REPO" >/dev/null 2>&1; then
+            gh release delete latest --repo "$REPO" --yes --cleanup-tag
+          fi
+          NOTES="Rolling build from main commit ${BUILD_COMMIT} (version ${BUILD_VERSION}). Installers and in-app updates use this latest channel. Includes SHA256SUMS.txt and latest.json."
+          gh release create latest release-assets/* \
+            --repo "$REPO" \
+            --target "$GITHUB_SHA" \
+            --title "Latest main build" \
+            --notes "$NOTES" \
+            --prerelease

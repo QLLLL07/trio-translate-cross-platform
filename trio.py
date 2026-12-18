@@ -2,8 +2,10 @@
 """Keyboard-driven GTK 4 front end for Linux desktops."""
 
 from concurrent.futures import ThreadPoolExecutor
+import os
 from pathlib import Path
 import sys
+import threading
 
 import gi
 gi.require_version("Gtk", "4.0")
@@ -16,6 +18,10 @@ except (ImportError, ValueError):
     # X11, other Wayland desktops and GTK builds without GdkWayland still run.
     GdkWayland = None
 
+import actions
+import instance
+import runtime
+import updater
 from capture import CaptureError, grab_region, recognize
 from speech import Speaker
 from translator import (BACKEND_CHOICES, LANGUAGES, LIMIT, SPEECH_CHOICES,
@@ -152,6 +158,197 @@ class Result:
             self.window.fill(self.value.text, submit=True)
 
 
+class UpdateWindow(Gtk.Window):
+    """GTK update window sharing the same verified update flow as Tk."""
+
+    def __init__(self, parent):
+        super().__init__(title="Trio Translate updates", transient_for=parent,
+                         modal=False, resizable=False, default_width=540,
+                         css_classes=["trio"])
+        self.parent = parent
+        self.closed = False
+        self.checking = False
+        self.installing = False
+        self.info = None
+        self._last_percent = -1
+        self.connect("close-request", self.on_close)
+        layout = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        layout.set_margin_top(16)
+        layout.set_margin_bottom(16)
+        layout.set_margin_start(16)
+        layout.set_margin_end(16)
+        self.set_child(layout)
+        layout.append(label("Trio Translate updates", "title"))
+        layout.append(label("Channel: latest (GitHub main builds)", "quiet"))
+        layout.append(label(f"Current version: {updater.current_label()}", "quiet"))
+        self.target_label = label("Latest version: checking…", "quiet")
+        layout.append(self.target_label)
+        self.status_label = label("", "quiet")
+        self.status_label.set_wrap(True)
+        self.status_label.set_max_width_chars(62)
+        layout.append(self.status_label)
+        buttons = Gtk.Box(spacing=8)
+        buttons.set_halign(Gtk.Align.END)
+        self.check_button = Gtk.Button(label="Check again", focus_on_click=False)
+        self.check_button.connect("clicked", lambda *_: self.check())
+        buttons.append(self.check_button)
+        self.install_button = Gtk.Button(label="Download and install update",
+                                         focus_on_click=False)
+        self.install_button.set_sensitive(False)
+        self.install_button.connect("clicked", lambda *_: self.install())
+        buttons.append(self.install_button)
+        self.close_button = Gtk.Button(label="Close", focus_on_click=False)
+        self.close_button.connect("clicked", lambda *_: self.close())
+        buttons.append(self.close_button)
+        layout.append(buttons)
+        self.present()
+        GLib.timeout_add(50, self._first_check)
+
+    def _first_check(self):
+        if not self.closed:
+            self.check()
+        return GLib.SOURCE_REMOVE
+
+    def _status(self, text, style="quiet"):
+        if self.closed:
+            return
+        self.status_label.set_label(text)
+        self.status_label.set_css_classes([style])
+
+    def check(self, *_args):
+        if self.closed or self.checking or self.installing:
+            return
+        self.checking = True
+        self.info = None
+        self.install_button.set_sensitive(False)
+        self.check_button.set_sensitive(False)
+        self.target_label.set_label("Latest version: checking…")
+        self._status("Checking the latest channel…")
+        proxy = getattr(self.parent.config, "proxy", "")
+
+        def work():
+            try:
+                info = updater.check_latest(proxy=proxy)
+                error = ""
+            except Exception as exc:
+                info, error = None, str(exc)
+            GLib.idle_add(self._checked, info, error)
+
+        threading.Thread(target=work, name="trio-update-check", daemon=True).start()
+
+    def _checked(self, info, error):
+        if self.closed:
+            return GLib.SOURCE_REMOVE
+        self.checking = False
+        self.check_button.set_sensitive(True)
+        if error:
+            self.target_label.set_label("Latest version: unavailable")
+            self._status(error, "alert")
+            return GLib.SOURCE_REMOVE
+        self.info = info
+        self.target_label.set_label(f"Latest version: {info.target_label()}")
+        if not info.available:
+            self._status("You have the latest build from the latest channel.")
+            return GLib.SOURCE_REMOVE
+        if not runtime.is_frozen():
+            self._status(
+                "An update is available, but one-click installation replaces an "
+                "installed package. Download the installer from GitHub Releases "
+                "to update this source checkout.")
+            return GLib.SOURCE_REMOVE
+        self._status(
+            "Update available. The download is verified before it is installed. "
+            "Your settings, hotkeys and user data are kept.")
+        self.install_button.set_sensitive(True)
+        return GLib.SOURCE_REMOVE
+
+    def install(self, *_args):
+        if (self.closed or self.installing or not self.info
+                or not self.info.available):
+            return
+        if not runtime.is_frozen():
+            self._status(
+                "One-click installation is only available in the installed "
+                "packaged app. Use the installer from GitHub Releases.",
+                "alert")
+            return
+        self.installing = True
+        self._last_percent = -1
+        self.check_button.set_sensitive(False)
+        self.install_button.set_sensitive(False)
+        self.close_button.set_sensitive(False)
+        self._status(f"Downloading and verifying {self.info.asset.name}…")
+        proxy = getattr(self.parent.config, "proxy", "")
+        info = self.info
+
+        def progress(done, total):
+            if not total or self.closed:
+                return
+            percent = min(100, int(done * 100 / total))
+            if percent == self._last_percent:
+                return
+            self._last_percent = percent
+            GLib.idle_add(self._progress, percent)
+
+        def work():
+            try:
+                staged = updater.stage_update(info, proxy=proxy, progress=progress)
+                updater.schedule_install(staged, app_pid=os.getpid())
+                error = ""
+            except Exception as exc:
+                error = str(exc)
+            GLib.idle_add(self._install_done, error)
+
+        threading.Thread(target=work, name="trio-update-install", daemon=True).start()
+
+    def _progress(self, percent):
+        if self.closed or not self.installing:
+            return GLib.SOURCE_REMOVE
+        self._status(
+            f"Downloading and verifying {self.info.asset.name}… {percent}%")
+        return GLib.SOURCE_REMOVE
+
+    def _install_done(self, error):
+        if self.closed:
+            return GLib.SOURCE_REMOVE
+        if not error:
+            self._status("Update verified. Restarting Trio to finish the update…",
+                         "success")
+            GLib.timeout_add(400, self._restart)
+            return GLib.SOURCE_REMOVE
+        self.installing = False
+        self.check_button.set_sensitive(True)
+        self.close_button.set_sensitive(True)
+        if self.info and self.info.available:
+            self.install_button.set_sensitive(True)
+        self._status(error, "alert")
+        if self.parent is not None:
+            self.parent.notice(error, "alert")
+        return GLib.SOURCE_REMOVE
+
+    def _restart(self):
+        if self.closed:
+            return GLib.SOURCE_REMOVE
+        self.closed = True
+        if (self.parent is not None
+                and getattr(self.parent, "update_window", None) is self):
+            self.parent.update_window = None
+        self.destroy()
+        application = self.parent.get_application() if self.parent is not None else None
+        if application is not None:
+            application.quit()
+        return GLib.SOURCE_REMOVE
+
+    def on_close(self, *_args):
+        if self.installing:
+            return True
+        self.closed = True
+        if (self.parent is not None
+                and getattr(self.parent, "update_window", None) is self):
+            self.parent.update_window = None
+        return False
+
+
 class Window(Gtk.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title="Trio Translate", decorated=False,
@@ -167,6 +364,7 @@ class Window(Gtk.ApplicationWindow):
             self.config_error = str(error)
         self.backend_buttons = {}
         self.speech_buttons = {}
+        self.update_window = None
         self.speaker = Speaker(self.voice_changed)
         self.revision = 0
         self.read_id = 0
@@ -189,6 +387,12 @@ class Window(Gtk.ApplicationWindow):
         self.provider = Gtk.Label(label=backend_status(Settings()), css_classes=["quiet"],
                                   tooltip_text="Current translation backend and online service.")
         header.append(self.provider)
+        self.update_button = Gtk.Button(
+            label="Update",
+            tooltip_text="Check for updates from the latest channel",
+            focus_on_click=False, css_classes=["update"])
+        self.update_button.connect("clicked", lambda *_: self.open_update_dialog())
+        header.append(self.update_button)
         self.options = Gtk.MenuButton(tooltip_text="Translation and speech options",
                                       focus_on_click=False)
         self.options.add_css_class("options")
@@ -286,8 +490,11 @@ class Window(Gtk.ApplicationWindow):
         self.get_clipboard().connect("changed", self.ownership_changed)
         self.apply_config_ui()
         self.edited()
-        if self.config_error:
-            self.notice(self.config_error, "alert")
+        startup_errors = [error for error in (
+            self.config_error, updater.consume_update_failure()) if error]
+        self._pending_startup_error = " ".join(startup_errors)
+        if startup_errors:
+            self.notice(self._pending_startup_error, "alert")
 
     def identify_surface(self, *_):
         surface = self.get_surface()
@@ -296,6 +503,21 @@ class Window(Gtk.ApplicationWindow):
 
     def text(self):
         return self.buffer.get_text(*self.buffer.get_bounds(), False).strip()
+
+    def invoke(self):
+        """Show the existing translator without clearing the current input."""
+        if self.picking:
+            return
+        self.waiting = False
+        self.read_id += 1
+        self.present()
+        self.editor.grab_focus()
+
+    def open_update_dialog(self):
+        if self.update_window is not None and not self.update_window.closed:
+            self.update_window.present()
+            return
+        self.update_window = UpdateWindow(self)
 
     def open(self, selection):
         if self.picking:
@@ -308,6 +530,9 @@ class Window(Gtk.ApplicationWindow):
             self.config_error = str(error)
             self.notice(str(error), "alert")
         self.apply_config_ui()
+        if self._pending_startup_error:
+            self.notice(self._pending_startup_error, "alert")
+            self._pending_startup_error = ""
         self.waiting = selection
         self.present()
         self.editor.grab_focus()
@@ -433,10 +658,18 @@ class Window(Gtk.ApplicationWindow):
                 self.fill(raw.strip(), submit=automatic)
             elif not automatic:
                 self.notice("No text on the clipboard.", "alert")
+            elif automatic:
+                self.notice("No selected text found. Select text in another app, "
+                            "or press Ctrl+V to paste.", "alert")
 
         clipboard.read_text_async(None, ready)
 
     def dismiss(self, *_):
+        if (self.update_window is not None
+                and self.update_window.installing):
+            self.notice("Update in progress. Wait for the update to finish.",
+                        "alert")
+            return True
         self.set_visible(False)
         self.clear()
         # On Wayland the owner has to remain alive to serve a subsequent paste.
@@ -678,6 +911,7 @@ class Application(Gtk.Application):
         # Keep the Wayland app ID stable while versioning the command channel.
         super().__init__(application_id=APP_ID + ".v2", flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
         self.window = None
+        self.instance = None
 
     def do_startup(self):
         Gtk.Application.do_startup(self)
@@ -687,17 +921,64 @@ class Application(Gtk.Application):
             Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
         )
 
-    def do_command_line(self, command):
+    def do_shutdown(self):
+        if self.window is not None and self.window.update_window is not None:
+            self.window.update_window.closed = True
+        if self.instance is not None:
+            try:
+                self.instance.close()
+            except Exception:
+                pass
+            self.instance = None
+        Gtk.Application.do_shutdown(self)
+
+    def start_instance(self):
+        if self.instance is not None:
+            return True
+        server = instance.SingleInstance("app")
+        if not server.start(
+                lambda action: GLib.idle_add(self.forwarded_action, action)):
+            return False
+        self.instance = server
+        return True
+
+    def forwarded_action(self, action):
         if self.window is None:
             self.window = Window(self)
+        if action == "invoke":
+            self.window.invoke()
+        elif action == "selection":
+            self.window.open(True)
+        elif action == "screenshot":
+            self.window.capture()
+        return GLib.SOURCE_REMOVE
+
+    def do_command_line(self, command):
         args = command.get_arguments()
+        explicit = actions.action_from_args(args)
+        action = explicit or "invoke"
+        if not self.start_instance():
+            instance.send_action(action)
+            GLib.idle_add(self.quit)
+            return 0
+        fresh = self.window is None
+        if fresh:
+            self.window = Window(self)
         if "--screen" in args:
             self.window.capture()
+        elif "--selection" in args:
+            self.window.open(True)
+        elif explicit == "invoke" or not fresh:
+            self.window.invoke()
         else:
-            self.window.open("--selection" in args)
+            self.window.open(False)
         return 0
 
 
 if __name__ == "__main__":
     GLib.set_application_name("Trio Translate")
+    argv = sys.argv[1:]
+    requested_action = actions.action_from_args(argv) or "invoke"
+    if instance.send_action(requested_action):
+        raise SystemExit(0)
     raise SystemExit(Application().run(sys.argv))

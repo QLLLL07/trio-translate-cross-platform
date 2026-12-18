@@ -18,6 +18,7 @@ from urllib.request import build_opener, ProxyHandler, Request
 
 from readings import reading
 from platforms import cooldown_path, settings_path, user_dir
+import hotkeys
 
 LANGUAGES = {"en": "English", "ja": "Japanese", "zh-CN": "Chinese"}
 LIMIT = 4500
@@ -74,12 +75,18 @@ class Settings:
     provider: str = "auto"
     backend: str = "auto"
     speech: str = "auto"
+    hotkey_invoke: str = ""
+    hotkey_selection: str = ""
+    hotkey_screenshot: str = ""
 
     def __post_init__(self):
         # Accept newer aliases when Settings is built directly by integrations.
         if self.provider in ("online", "local"):
             object.__setattr__(self, "backend", self.provider)
             object.__setattr__(self, "provider", "auto")
+
+    def hotkeys(self):
+        return resolved_hotkeys(self)
 
     def service(self):
         if self.provider == "mymemory":
@@ -110,8 +117,19 @@ def _toml_string(value):
     return json.dumps(value, ensure_ascii=False)
 
 
-def format_settings(config):
+def resolved_hotkeys(config, platform=None, niri=None):
+    """Return the effective binding for each global action."""
+    defaults = hotkeys.default_bindings(platform=platform, niri=niri)
+    return {
+        "invoke": config.hotkey_invoke or defaults["invoke"],
+        "selection": config.hotkey_selection or defaults["selection"],
+        "screenshot": config.hotkey_screenshot or defaults["screenshot"],
+    }
+
+
+def format_settings(config, platform=None, niri=None):
     """Render settings in the documented TOML format."""
+    bindings = resolved_hotkeys(config, platform=platform, niri=niri)
     return (
         "# Trio Translate settings\n"
         "# Leave proxy empty for a direct connection. HTTPS_PROXY/HTTP_PROXY override it.\n"
@@ -123,6 +141,12 @@ def format_settings(config):
         f"backend = {_toml_string(config.backend)}\n"
         "# Speech backend: \"auto\" (system voice, then online), \"local\", \"online\" or \"off\".\n"
         f"speech = {_toml_string(config.speech)}\n"
+        "# Global shortcuts. Leave a value empty to use the platform default;\n"
+        "# run install.py again after changing bindings to update niri/autostart.\n"
+        "[hotkeys]\n"
+        f"invoke = {_toml_string(bindings['invoke'])}\n"
+        f"selection = {_toml_string(bindings['selection'])}\n"
+        f"screenshot = {_toml_string(bindings['screenshot'])}\n"
     )
 
 
@@ -161,14 +185,41 @@ def settings(path=None):
         raw_speech = data.get("speech", data.get("speech_backend", "auto"))
         if raw_speech not in SPEECH_MODES:
             raise ValueError
+        raw_hotkeys = data.get("hotkeys", {})
+        if not isinstance(raw_hotkeys, dict):
+            raise ValueError
+        defaults = hotkeys.default_bindings()
+        hotkey_values = {}
+        for action in ("invoke", "selection", "screenshot"):
+            field = hotkeys.SETTINGS_FIELDS[action]
+            raw = raw_hotkeys.get(action, raw_hotkeys.get(
+                "screen" if action == "screenshot" else action, ""))
+            if not isinstance(raw, str):
+                raise ValueError
+            if not raw.strip():
+                hotkey_values[field] = ""
+                continue
+            normalized = hotkeys.normalize_binding(raw)
+            default = hotkeys.normalize_binding(defaults[action])
+            hotkey_values[field] = "" if normalized == default else normalized
+        resolved = hotkeys.validate_bindings({
+            "invoke": hotkey_values["hotkey_invoke"] or defaults["invoke"],
+            "selection": hotkey_values["hotkey_selection"] or defaults["selection"],
+            "screenshot": hotkey_values["hotkey_screenshot"] or defaults["screenshot"],
+        })
     except FileNotFoundError:
         fallback, provider, raw_backend, raw_speech = "", "auto", "auto", "auto"
-    except (OSError, ValueError):
+        hotkey_values = {
+            "hotkey_invoke": "", "hotkey_selection": "", "hotkey_screenshot": ""}
+    except (OSError, ValueError, hotkeys.HotkeyError):
         raise TranslationError("Check trio-translate/settings.toml for invalid settings.") from None
     # Explicit proxy environment variables take priority over the settings file.
     proxy = (os.getenv("https_proxy") or os.getenv("HTTPS_PROXY") or
              os.getenv("http_proxy") or os.getenv("HTTP_PROXY") or fallback)
-    return Settings(proxy, provider, raw_backend, raw_speech)
+    return Settings(proxy, provider, raw_backend, raw_speech,
+                    hotkey_values["hotkey_invoke"],
+                    hotkey_values["hotkey_selection"],
+                    hotkey_values["hotkey_screenshot"])
 
 
 def _configured_proxy(path):
@@ -208,6 +259,19 @@ def update_setting(key, value, path=None):
         if not isinstance(value, str):
             raise TranslationError("Proxy must be text, for example http://proxy:8080.")
         config = replace(config, proxy=value)
+    elif key in ("hotkey_invoke", "hotkey_selection", "hotkey_screenshot",
+                 "invoke", "selection", "screenshot"):
+        field = key if key.startswith("hotkey_") else f"hotkey_{key}"
+        if not isinstance(value, str):
+            raise TranslationError("Hotkey must be text like Ctrl+Alt+Shift+T.")
+        if value.strip():
+            try:
+                value = hotkeys.normalize_binding(value)
+            except hotkeys.HotkeyError as error:
+                raise TranslationError(str(error)) from None
+        else:
+            value = ""
+        config = replace(config, **{field: value})
     else:
         raise TranslationError(f"Unknown setting: {key}")
     return save_settings(config, target)

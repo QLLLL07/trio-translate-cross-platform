@@ -29,6 +29,8 @@ window.trio {
 .trio .hero:focus-within { border-color: #53a89d; box-shadow: 0 0 0 1px alpha(#53a89d, .18); }
 .trio .language button { background: #e5f3f0; padding: 3px 10px; color: #085f57; font-weight: 650; }
 .trio .language button:hover { background: #d3ede7; }
+.trio button.update { background: #e5f3f0; color: #085f57; font-weight: 650; padding: 3px 10px; }
+.trio button.update:hover { background: #d3ede7; }
 .trio .language arrow { margin-left: 6px; }
 .trio popover contents { padding: 5px; background: #fff; border: 1px solid #d5dfdf; }
 .trio popover button { background: transparent; color: #213941; font-weight: 500; padding: 5px 12px; }

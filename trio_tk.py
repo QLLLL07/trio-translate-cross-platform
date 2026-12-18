@@ -2,10 +2,16 @@
 """Minimal cross-platform Tk front end for Trio Translate. No PyGObject needed."""
 
 from concurrent.futures import ThreadPoolExecutor
+import os
 import queue
 import sys
+import threading
 from pathlib import Path
 
+import actions
+import instance
+import runtime
+import updater
 from capture import CaptureError, enable_windows_dpi_awareness, grab_region, recognize
 from speech import TkSpeaker
 from translator import (BACKEND_CHOICES, LANGUAGES, LIMIT, SPEECH_CHOICES,
@@ -150,6 +156,193 @@ class ResultPanel:
         return self.value.target if self.value else None
 
 
+class UpdateDialog:
+    """Tk update window: check latest, then download, verify and restart."""
+
+    def __init__(self, app):
+        self.app = app
+        self.closed = False
+        self.checking = False
+        self.installing = False
+        self.info = None
+        self._last_percent = -1
+        self.window = tk.Toplevel(app.root)
+        self.window.title("Trio Translate updates")
+        self.window.transient(app.root)
+        self.window.resizable(False, False)
+        self.window.geometry("540x300")
+        self.window.protocol("WM_DELETE_WINDOW", self.close)
+        frame = ttk.Frame(self.window, padding=16)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text="Trio Translate updates",
+                  font=("TkDefaultFont", 13, "bold")).pack(anchor="w")
+        ttk.Label(frame, text="Channel: latest (GitHub main builds)",
+                  foreground="#5b6670").pack(anchor="w", pady=(4, 10))
+        self.current_var = tk.StringVar(
+            value=f"Current version: {updater.current_label()}")
+        ttk.Label(frame, textvariable=self.current_var).pack(anchor="w")
+        self.target_var = tk.StringVar(value="Latest version: checking…")
+        ttk.Label(frame, textvariable=self.target_var).pack(anchor="w", pady=(3, 10))
+        self.status_var = tk.StringVar(value="")
+        self.status_label = tk.Label(
+            frame, textvariable=self.status_var, justify="left",
+            wraplength=490, anchor="w", fg="#5b6670")
+        self.status_label.pack(fill="x", pady=(0, 12))
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill="x", side="bottom")
+        self.close_button = ttk.Button(buttons, text="Close", command=self.close)
+        self.close_button.pack(side="right")
+        self.install_button = ttk.Button(
+            buttons, text="Download and install update",
+            command=self.install, state="disabled")
+        self.install_button.pack(side="right", padx=(0, 8))
+        self.check_button = ttk.Button(buttons, text="Check again", command=self.check)
+        self.check_button.pack(side="right", padx=(0, 8))
+        self.window.after(10, self.check)
+
+    def _status(self, text, style="quiet"):
+        colors = {"success": "#087443", "quiet": "#5b6670",
+                  "alert": "#b42318", "info": "#5b6670"}
+        self.status_var.set(text)
+        try:
+            self.status_label.configure(fg=colors.get(style, "#5b6670"))
+        except tk.TclError:
+            pass
+
+    def check(self):
+        if self.closed or self.checking or self.installing:
+            return
+        self.checking = True
+        self.info = None
+        self.install_button.configure(state="disabled")
+        self.check_button.configure(state="disabled")
+        self.target_var.set("Latest version: checking…")
+        self._status("Checking the latest channel…")
+        proxy = getattr(self.app.config, "proxy", "")
+
+        def work():
+            try:
+                info = updater.check_latest(proxy=proxy)
+                error = ""
+            except Exception as exc:
+                info, error = None, str(exc)
+            self.app.dispatch(lambda: self._checked(info, error))
+
+        threading.Thread(target=work, name="trio-update-check", daemon=True).start()
+
+    def _checked(self, info, error):
+        if self.closed or not self.app.alive:
+            return
+        self.checking = False
+        self.check_button.configure(state="normal")
+        if error:
+            self.target_var.set("Latest version: unavailable")
+            self._status(error, "alert")
+            return
+        self.info = info
+        self.target_var.set(f"Latest version: {info.target_label()}")
+        if not info.available:
+            self._status("You have the latest build from the latest channel.")
+            return
+        if not runtime.is_frozen():
+            self._status(
+                "An update is available, but one-click installation replaces an "
+                "installed package. Download the installer from GitHub Releases "
+                "to update this source checkout.")
+            return
+        self._status(
+            "Update available. The download is verified before it is installed. "
+            "Your settings, hotkeys and user data are kept.")
+        self.install_button.configure(state="normal")
+
+    def install(self):
+        if (self.closed or self.installing or not self.info
+                or not self.info.available):
+            return
+        if not runtime.is_frozen():
+            self._status(
+                "One-click installation is only available in the installed "
+                "packaged app. Use the installer from GitHub Releases.",
+                "alert")
+            return
+        self.installing = True
+        self._last_percent = -1
+        self.check_button.configure(state="disabled")
+        self.install_button.configure(state="disabled")
+        self.close_button.configure(state="disabled")
+        self._status(f"Downloading and verifying {self.info.asset.name}…")
+        proxy = getattr(self.app.config, "proxy", "")
+        info = self.info
+
+        def progress(done, total):
+            if not total or self.closed:
+                return
+            percent = min(100, int(done * 100 / total))
+            if percent == self._last_percent:
+                return
+            self._last_percent = percent
+            self.app.dispatch(lambda: self._progress(percent))
+
+        def work():
+            try:
+                staged = updater.stage_update(info, proxy=proxy, progress=progress)
+                updater.schedule_install(staged, app_pid=os.getpid())
+                error = ""
+            except Exception as exc:
+                error = str(exc)
+            self.app.dispatch(lambda: self._install_done(error))
+
+        threading.Thread(target=work, name="trio-update-install", daemon=True).start()
+
+    def _progress(self, percent):
+        if self.closed or not self.installing:
+            return
+        self._status(
+            f"Downloading and verifying {self.info.asset.name}… {percent}%")
+
+    def _install_done(self, error):
+        if self.closed or not self.app.alive:
+            return
+        if not error:
+            self._status("Update verified. Restarting Trio to finish the update…",
+                         "success")
+            self.window.after(350, self._restart)
+            return
+        self.installing = False
+        self.check_button.configure(state="normal")
+        self.close_button.configure(state="normal")
+        if self.info and self.info.available:
+            self.install_button.configure(state="normal")
+        self._status(error, "alert")
+        self.app.notice(error, "alert")
+
+    def _restart(self):
+        if self.closed:
+            return
+        self.closed = True
+        self.installing = False
+        try:
+            self.window.destroy()
+        except tk.TclError:
+            pass
+        if self.app.update_dialog is self:
+            self.app.update_dialog = None
+        self.app.close(force=True)
+
+    def close(self):
+        if self.installing:
+            return
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            self.window.destroy()
+        except tk.TclError:
+            pass
+        if self.app.update_dialog is self:
+            self.app.update_dialog = None
+
+
 class TranslatorApp:
     def __init__(self, root):
         self.root = root
@@ -170,6 +363,8 @@ class TranslatorApp:
         self.waiting = False
         self._filling = False
         self.alive = True
+        self.server = None
+        self.update_dialog = None
         self.events = queue.Queue()
         self.workers = ThreadPoolExecutor(max_workers=3, thread_name_prefix="trio-tk")
         self.pending = []
@@ -182,16 +377,21 @@ class TranslatorApp:
         self.root.after(40, self._drain)
         self.update_source("auto")
         self.edited()
-        if self.config_error:
-            self.notice(self.config_error, "alert")
+        startup_errors = [error for error in (
+            self.config_error, updater.consume_update_failure()) if error]
+        if startup_errors:
+            self.notice(" ".join(startup_errors), "alert")
 
     def _build_ui(self):
         header = ttk.Frame(self.root, padding=(12, 10, 12, 4))
         header.pack(fill="x")
         ttk.Label(header, text=APP_TITLE, font=("TkDefaultFont", 14, "bold")).pack(side="left")
         self.provider_var = tk.StringVar(value=backend_status(Settings()))
+        self.update_button = ttk.Button(
+            header, text="Check for updates", command=self.open_update_dialog)
+        self.update_button.pack(side="right")
         ttk.Label(header, textvariable=self.provider_var,
-                  foreground="#5b6670").pack(side="right")
+                  foreground="#5b6670").pack(side="right", padx=(0, 10))
 
         options = ttk.Frame(self.root, padding=(12, 0, 12, 4))
         options.pack(fill="x")
@@ -308,11 +508,24 @@ class TranslatorApp:
         self.close()
         return "break"
 
-    def close(self):
+    def close(self, force=False):
         if not self.alive:
+            return
+        if (not force and self.update_dialog is not None
+                and self.update_dialog.installing):
+            self.notice("Update in progress. Wait for the update to finish.", "alert")
             return
         self.alive = False
         self.picking = False
+        if self.update_dialog is not None:
+            self.update_dialog.closed = True
+            self.update_dialog = None
+        if self.server is not None:
+            try:
+                self.server.close()
+            except Exception:
+                pass
+            self.server = None
         try:
             self.speaker.reset()
         except Exception:
@@ -624,22 +837,100 @@ class TranslatorApp:
         return "break"
 
     # ---- screenshots and selection -------------------------------------------
-    def apply_selection(self):
-        if sys.platform in ("win32", "darwin"):
-            paste_key = "Command+V" if sys.platform == "darwin" else "Ctrl+V"
-            self.notice(f"Automatic selection is only available on Linux Wayland. "
-                        f"Press {paste_key} to paste.", "alert")
-            self.input.focus_set()
+    def present(self):
+        """Bring the window to the front without clearing the current input."""
+        if not self.alive:
             return
+        try:
+            self.root.deiconify()
+        except tk.TclError:
+            pass
+        try:
+            self.root.lift()
+        except tk.TclError:
+            pass
+        try:
+            self.root.attributes("-topmost", True)
+            self.root.after(80, self._clear_topmost)
+        except tk.TclError:
+            pass
+        try:
+            self.root.focus_force()
+        except tk.TclError:
+            pass
+        self.input.focus_set()
+
+    def _clear_topmost(self):
+        if not self.alive:
+            return
+        try:
+            self.root.attributes("-topmost", False)
+        except tk.TclError:
+            pass
+
+    def open_update_dialog(self):
+        if not self.alive:
+            return
+        if self.update_dialog is not None and not self.update_dialog.closed:
+            try:
+                self.update_dialog.window.deiconify()
+                self.update_dialog.window.lift()
+            except tk.TclError:
+                self.update_dialog = None
+            if self.update_dialog is not None:
+                return
+        self.update_dialog = UpdateDialog(self)
+
+    def handle_action(self, action, startup=False):
+        if not self.alive:
+            return
+        if action == "invoke":
+            self.present()
+        elif action == "screenshot":
+            self.capture(startup=startup)
+        elif action == "selection":
+            self.selection_action(startup=startup)
+        else:
+            self.notice(f"Unknown Trio action: {action}", "alert")
+
+    def selection_action(self, startup=False):
+        if self.picking:
+            return
+        if sys.platform in ("win32", "darwin"):
+            # Capture before showing Trio so the shortcut copy reaches the app
+            # that currently owns focus, then restore the old clipboard.
+            try:
+                text = actions.capture_selected_text()
+            except actions.ActionError as error:
+                self.present()
+                self.notice(str(error), "alert")
+                return
+            self.present()
+            self.fill(text.strip(), submit=True)
+            return
+        self.present()
+        token = self.read_id
+        self.root.after(90, lambda: self._apply_linux_selection(token))
+
+    def _apply_linux_selection(self, token):
+        if not self.alive or token != self.read_id:
+            return
+        raw = None
         try:
             raw = self.root.selection_get(selection="PRIMARY")
         except tk.TclError:
             raw = None
+        if not raw or not str(raw).strip():
+            raw = actions.read_linux_primary()
         if raw and str(raw).strip():
             self.fill(str(raw).strip(), submit=True)
         else:
-            self.notice("No primary selection found. Paste with Ctrl+V.", "alert")
+            self.notice("No selected text found. " + actions.linux_selection_hint(),
+                        "alert")
             self.input.focus_set()
+
+    def apply_selection(self):
+        self.selection_action()
 
     def capture(self, startup=False):
         if self.picking:
@@ -709,26 +1000,51 @@ def _parse_args(argv):
 
 
 def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    action = actions.action_from_args(args)
+    request = action or "invoke"
+    if instance.send_action(request):
+        return 0
     if tk is None or ttk is None:
         raise SystemExit(
             "Tk is not available in this Python installation. On Linux install "
             "python3-tk; on Windows/macOS reinstall Python with Tcl/Tk support."
         )
-    selection, screen = _parse_args(sys.argv[1:] if argv is None else argv)
     enable_windows_dpi_awareness()
     try:
         root = tk.Tk()
     except tk.TclError as error:
         raise SystemExit(f"Could not open a Tk window (check the display server): {error}")
-    app = TranslatorApp(root)
-    if screen:
+    hidden_start = (
+        action == "screenshot"
+        or (action == "selection" and sys.platform in ("win32", "darwin"))
+    )
+    if hidden_start:
         root.withdraw()
-        root.after(120, lambda: app.capture(startup=True))
-    elif selection:
-        root.after(120, app.apply_selection)
-    else:
-        app.input.focus_set()
-    root.mainloop()
+    app = TranslatorApp(root)
+    server = instance.SingleInstance("app")
+    if not server.start(
+            lambda received: app.dispatch(
+                lambda: app.handle_action(received))):
+        # Another window won a startup race; forward this action to it.
+        instance.send_action(request)
+        app.close()
+        return 0
+    app.server = server
+    try:
+        if action == "screenshot":
+            root.withdraw()
+            root.after(120, lambda: app.capture(startup=True))
+        elif action == "selection":
+            root.after(120, lambda: app.handle_action("selection", startup=True))
+        else:
+            app.input.focus_set()
+        root.mainloop()
+    finally:
+        try:
+            server.close()
+        except Exception:
+            pass
     return 0
 
 

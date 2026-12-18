@@ -77,6 +77,16 @@ def tools_dir():
     return user_dir("data") / "tools"
 
 
+def service_pid_path():
+    """Per-user file recording the background shortcut service process."""
+    return user_dir("state") / "service.pid"
+
+
+def updates_dir():
+    """Per-user state directory for update helper scripts and status files."""
+    return user_dir("state") / "updates"
+
+
 def python_supported(version=None):
     """True when the running interpreter is Python 3.11 or newer."""
     version = version or sys.version_info
