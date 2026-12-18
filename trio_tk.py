@@ -1,0 +1,667 @@
+#!/usr/bin/env python3
+"""Minimal cross-platform Tk front end for Trio Translate. No PyGObject needed."""
+
+from concurrent.futures import ThreadPoolExecutor
+import queue
+import sys
+from pathlib import Path
+
+from capture import CaptureError, enable_windows_dpi_awareness, grab_region, recognize
+from speech import TkSpeaker
+from translator import (LANGUAGES, LIMIT, MEMORY, TranslationError, han_hint,
+                        settings, source_hint, targets, translate)
+
+try:
+    import tkinter as tk
+    from tkinter import ttk
+except ImportError:  # Reported clearly by main() when Tk is missing.
+    tk = None
+    ttk = None
+
+ROOT = Path(__file__).resolve().parent
+APP_TITLE = "Trio Translate"
+SYMBOLS = {"en": "A", "ja": "あ", "zh-CN": "汉"}
+NAMES = {**LANGUAGES, "zh-CN": "Simplified Chinese"}
+LANGUAGE_CHOICES = [
+    ("auto", "Detect automatically"),
+    ("en", "English"),
+    ("ja", "Japanese  日本語"),
+    ("zh-CN", "Chinese  简体中文"),
+]
+CHOICE_BY_LABEL = dict(LANGUAGE_CHOICES)
+LABEL_BY_CODE = {code: label for code, label in LANGUAGE_CHOICES}
+
+
+def _clipboard_failure_message():
+    return "No text on the clipboard."
+
+
+class ResultPanel:
+    def __init__(self, app, index):
+        self.app = app
+        self.index = index
+        self.value = None
+        self.target = None
+        self.frame = ttk.Frame(app.results)
+        heading = ttk.Frame(self.frame)
+        heading.pack(fill="x")
+        self.symbol_var = tk.StringVar(value="…")
+        self.name_var = tk.StringVar(value="Translation")
+        ttk.Label(heading, textvariable=self.symbol_var, width=2).pack(side="left")
+        ttk.Label(heading, textvariable=self.name_var).pack(side="left", padx=(4, 0))
+        self.use_button = ttk.Button(heading, text="Use as input", width=12,
+                                     command=self.use, state="disabled")
+        self.use_button.pack(side="right", padx=(4, 0))
+        self.copy_button = ttk.Button(heading, text="Copy", width=6,
+                                      command=self.copy_text, state="disabled")
+        self.copy_button.pack(side="right", padx=(4, 0))
+        self.speak_button = ttk.Button(heading, text="Speak", width=6,
+                                       command=self.listen, state="disabled")
+        self.speak_button.pack(side="right", padx=(4, 0))
+        body = ttk.Frame(self.frame)
+        body.pack(fill="both", expand=True, pady=(4, 0))
+        self.text = tk.Text(body, height=4, wrap="word", state="disabled",
+                            relief="solid", borderwidth=1)
+        scroll = ttk.Scrollbar(body, orient="vertical", command=self.text.yview)
+        self.text.configure(yscrollcommand=scroll.set)
+        self.text.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        self.reading_var = tk.StringVar(value="")
+        self.reading_label = ttk.Label(self.frame, textvariable=self.reading_var,
+                                       foreground="#5b6670", wraplength=580,
+                                       justify="left", anchor="w")
+        self.reading_label.pack(fill="x", pady=(2, 0))
+
+    def _set_text(self, text):
+        self.text.configure(state="normal")
+        self.text.delete("1.0", "end")
+        self.text.insert("1.0", text)
+        self.text.configure(state="disabled")
+
+    def selected_text(self):
+        try:
+            if self.text.tag_ranges("sel"):
+                return self.text.get("sel.first", "sel.last").strip()
+        except tk.TclError:
+            pass
+        return ""
+
+    def prepare(self, code):
+        self.value = None
+        self.target = code
+        self.name_var.set(NAMES.get(code, "Translation"))
+        self.symbol_var.set(SYMBOLS.get(code, "…"))
+        self._set_text("Translating…")
+        self.reading_var.set("")
+        for button in (self.copy_button, self.speak_button, self.use_button):
+            button.configure(state="disabled")
+
+    def show(self, result):
+        self.value = result
+        self.target = result.target
+        self._set_text(result.text)
+        reading = result.reading if result.reading and result.reading != result.text else ""
+        self.reading_var.set(reading)
+        for button in (self.copy_button, self.speak_button, self.use_button):
+            button.configure(state="normal")
+
+    def show_error(self):
+        self.value = None
+        self._set_text("Unavailable")
+        self.reading_var.set("")
+        for button in (self.copy_button, self.speak_button, self.use_button):
+            button.configure(state="disabled")
+
+    def clear(self):
+        self.value = None
+        self.target = None
+        self.name_var.set("Translation")
+        self.symbol_var.set("…")
+        self._set_text("")
+        self.reading_var.set("")
+        for button in (self.copy_button, self.speak_button, self.use_button):
+            button.configure(state="disabled")
+
+    def copy_text(self):
+        if self.value:
+            self.app.copy_to_clipboard(self.value.text)
+            self.app.notice(f"Copied {LANGUAGES[self.value.target]} translation")
+
+    def use(self):
+        if self.value:
+            self.app.source = self.value.target
+            self.app.update_source(self.value.target)
+            self.app.fill(self.value.text, submit=True)
+
+    def listen(self):
+        self.app.listen(self.index)
+
+    def current_text(self):
+        selected = self.selected_text()
+        return selected if selected else (self.value.text if self.value else "")
+
+    def current_language(self):
+        return self.value.target if self.value else None
+
+
+class TranslatorApp:
+    def __init__(self, root):
+        self.root = root
+        self.root.title(APP_TITLE)
+        self.root.geometry("680x760")
+        self.root.minsize(520, 480)
+        self.source = "auto"
+        self.detected = "auto"
+        self.config = None
+        self.revision = 0
+        self.read_id = 0
+        self.picking = False
+        self.waiting = False
+        self._filling = False
+        self.alive = True
+        self.events = queue.Queue()
+        self.workers = ThreadPoolExecutor(max_workers=3, thread_name_prefix="trio-tk")
+        self.pending = []
+        self.speaker = TkSpeaker(self.voice_changed, dispatch=self.dispatch)
+        self.speakers = []
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
+        self.root.bind("<Escape>", self._on_escape)
+        self._build_ui()
+        self.root.after(40, self._drain)
+        self.update_source("auto")
+        self.edited()
+
+    def _build_ui(self):
+        header = ttk.Frame(self.root, padding=(12, 10, 12, 4))
+        header.pack(fill="x")
+        ttk.Label(header, text=APP_TITLE, font=("TkDefaultFont", 14, "bold")).pack(side="left")
+        self.provider_var = tk.StringVar(value="Google Translate")
+        ttk.Label(header, textvariable=self.provider_var,
+                  foreground="#5b6670").pack(side="right")
+
+        toolbar = ttk.Frame(self.root, padding=(12, 4))
+        toolbar.pack(fill="x")
+        ttk.Label(toolbar, text="Language:").pack(side="left")
+        self.language_var = tk.StringVar(value="Detect automatically")
+        self.language_box = ttk.Combobox(
+            toolbar, textvariable=self.language_var, state="readonly", width=22,
+            values=[label for _code, label in LANGUAGE_CHOICES],
+        )
+        self.language_box.pack(side="left", padx=(6, 12))
+        self.language_box.bind("<<ComboboxSelected>>", self._on_language_selected)
+        self.input_speak_button = ttk.Button(toolbar, text="Speak", width=6,
+                                             command=lambda: self.listen(0),
+                                             state="disabled")
+        self.input_speak_button.pack(side="right", padx=(4, 0))
+        ttk.Button(toolbar, text="Screenshot", command=self.capture).pack(side="right", padx=(4, 0))
+        ttk.Button(toolbar, text="Clear", command=self.clear).pack(side="right", padx=(4, 0))
+        self.paste_button = ttk.Button(toolbar, text="Paste", command=self.paste)
+        self.paste_button.pack(side="right", padx=(4, 0))
+        self.speakers = [self.input_speak_button]
+
+        input_frame = ttk.Frame(self.root, padding=(12, 4))
+        input_frame.pack(fill="x")
+        body = ttk.Frame(input_frame)
+        body.pack(fill="x")
+        self.input = tk.Text(body, height=5, wrap="word", undo=True,
+                             relief="solid", borderwidth=1)
+        input_scroll = ttk.Scrollbar(body, orient="vertical", command=self.input.yview)
+        self.input.configure(yscrollcommand=input_scroll.set)
+        self.input.pack(side="left", fill="x", expand=True)
+        input_scroll.pack(side="right", fill="y")
+        self.input.bind("<<Modified>>", self._on_modified)
+        self.input.bind("<Return>", self._on_enter)
+        self.input.bind("<KP_Enter>", self._on_enter)
+        self.input.bind("<Control-v>", self._paste_at_cursor)
+        self.input.bind("<Command-v>", self._paste_at_cursor)
+        self.input.bind("<Control-V>", self._paste_at_cursor)
+        self.input.bind("<Command-V>", self._paste_at_cursor)
+        for modifier in ("Control", "Command"):
+            for number in (1, 2):
+                self.root.bind(f"<{modifier}-Key-{number}>",
+                               lambda _event, n=number: self._copy_shortcut(n))
+        for number in (1, 2):
+            self.root.bind(f"<Alt-Key-{number}>",
+                           lambda _event, n=number: self._use_shortcut(n))
+        for index, key in enumerate(("F1", "F2", "F3")):
+            self.root.bind(f"<{key}>", lambda _event, i=index: self._on_speak_key(i))
+        self.root.bind("<Control-l>", lambda _event: self._on_clear_key())
+        self.root.bind("<Command-l>", lambda _event: self._on_clear_key())
+
+        self.pronunciation_var = tk.StringVar(value="")
+        ttk.Label(self.root, textvariable=self.pronunciation_var, foreground="#5b6670",
+                  wraplength=640, justify="left", anchor="w").pack(fill="x", padx=12)
+
+        actions = ttk.Frame(self.root, padding=(12, 6))
+        actions.pack(fill="x")
+        self.notice_var = tk.StringVar(value="")
+        self.notice_label = tk.Label(actions, textvariable=self.notice_var, anchor="w",
+                                     justify="left", wraplength=430)
+        self.notice_label.pack(side="left", fill="x", expand=True)
+        self.submit_button = ttk.Button(actions, text="Translate  ↵", command=self.start)
+        self.submit_button.pack(side="right")
+
+        results_holder = ttk.Frame(self.root, padding=(12, 4, 12, 10))
+        results_holder.pack(fill="both", expand=True)
+        self.results = ttk.Frame(results_holder)
+        self.results.pack(fill="both", expand=True)
+        self.rows = [ResultPanel(self, 1), ResultPanel(self, 2)]
+        self.rows[0].frame.pack(fill="both", expand=True)
+        ttk.Separator(self.results).pack(fill="x", pady=6)
+        self.rows[1].frame.pack(fill="both", expand=True)
+        self.speakers.extend(row.speak_button for row in self.rows)
+
+    # ---- main-thread dispatch -------------------------------------------------
+    def dispatch(self, callback):
+        self.events.put(callback)
+
+    def _drain(self):
+        while True:
+            try:
+                callback = self.events.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                callback()
+            except Exception as error:  # Keep the UI alive after a late callback.
+                if self.alive:
+                    self.notice(f"Unexpected error: {error}", "alert")
+            if not self.alive:
+                return
+        if self.alive:
+            self.root.after(40, self._drain)
+
+    def _on_escape(self, _event=None):
+        self.close()
+        return "break"
+
+    def close(self):
+        if not self.alive:
+            return
+        self.alive = False
+        self.picking = False
+        try:
+            self.speaker.reset()
+        except Exception:
+            pass
+        for job in self.pending:
+            job.cancel()
+        self.pending = []
+        try:
+            self.workers.shutdown(wait=False, cancel_futures=True)
+        except TypeError:
+            self.workers.shutdown(wait=False)
+        try:
+            self.root.destroy()
+        except tk.TclError:
+            pass
+
+    # ---- notices and state ----------------------------------------------------
+    def notice(self, text, style="success"):
+        colors = {"success": "#087443", "quiet": "#5b6670", "alert": "#b42318",
+                  "info": "#5b6670"}
+        self.notice_var.set(text)
+        self.notice_label.configure(fg=colors.get(style, "#5b6670"))
+
+    def hint(self):
+        text = self.text()
+        if self.source == "auto" and source_hint(text) == "auto":
+            self.notice("Shared characters? Choose the source above.", "quiet")
+        elif all(row.value for row in self.rows):
+            self.notice("Ctrl/⌘+1 or Ctrl/⌘+2 copies a result; Use as input reverses it.",
+                        "quiet")
+        else:
+            self.notice("Shift+Enter for a new line; Ctrl/⌘+V pastes.", "quiet")
+
+    def text(self):
+        return self.input.get("1.0", "end-1c").strip()
+
+    def copy_to_clipboard(self, text):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        try:
+            self.root.update_idletasks()
+        except tk.TclError:
+            pass
+
+    def clipboard_text(self):
+        try:
+            raw = self.root.clipboard_get()
+        except tk.TclError:
+            return None
+        return raw if isinstance(raw, str) and raw.strip() else None
+
+    # ---- editing --------------------------------------------------------------
+    def _on_modified(self, _event=None):
+        if self.input.edit_modified():
+            self.input.edit_modified(False)
+            if not self._filling:
+                self.edited()
+
+    def edited(self):
+        self.waiting = False
+        self.read_id += 1
+        self.cancel()
+        text = self.text()
+        self.update_source(self.source)
+        self.submit_button.configure(
+            state="normal" if 0 < len(text) <= LIMIT else "disabled")
+        self.input_speak_button.configure(state="normal" if text else "disabled")
+        if len(text) > LIMIT:
+            self.notice(f"{len(text):,} characters. Shorten to {LIMIT:,} or fewer.", "alert")
+        else:
+            self.hint()
+
+    def fill(self, text, submit=False):
+        self._filling = True
+        try:
+            self.input.delete("1.0", "end")
+            self.input.insert("1.0", text)
+            self.input.edit_modified(False)
+            self.input.mark_set("insert", "end-1c")
+        finally:
+            self._filling = False
+        self.pronunciation_var.set("")
+        self.edited()
+        self.input.focus_set()
+        if submit and text.strip():
+            self.start()
+
+    def cancel(self):
+        self.speaker.reset()
+        self.revision += 1
+        for job in self.pending:
+            job.cancel()
+        self.pending = []
+        for row in self.rows:
+            row.clear()
+        self.pronunciation_var.set("")
+        self.submit_button.configure(
+            state="normal" if 0 < len(self.text()) <= LIMIT else "disabled")
+
+    def clear(self):
+        self.source = "auto"
+        self.language_var.set(LABEL_BY_CODE["auto"])
+        self.fill("")
+
+    def paste(self):
+        raw = self.clipboard_text()
+        if raw is None:
+            self.notice(_clipboard_failure_message(), "alert")
+            return
+        self.fill(raw.strip(), submit=False)
+
+    def _paste_at_cursor(self, _event=None):
+        raw = self.clipboard_text()
+        if raw is None:
+            self.notice(_clipboard_failure_message(), "alert")
+            return "break"
+        try:
+            self.input.delete("sel.first", "sel.last")
+        except tk.TclError:
+            pass
+        self.input.insert("insert", raw)
+        self.input.see("insert")
+        return "break"
+
+    # ---- language selection ---------------------------------------------------
+    def update_source(self, code):
+        self.detected = code
+        if self.source == "auto":
+            if code == "auto":
+                name = "Detect automatically"
+            else:
+                name = "Auto · " + LANGUAGES.get(code, code)
+        else:
+            name = LANGUAGES.get(self.source, self.source)
+        self.language_var.set(name)
+
+    def _on_language_selected(self, _event=None):
+        label = self.language_var.get()
+        code = CHOICE_BY_LABEL.get(label)
+        if code:
+            self.choose(code)
+
+    def choose(self, code):
+        self.source = code
+        self.edited()
+        if self.text():
+            self.start()
+
+    # ---- translation ----------------------------------------------------------
+    def start(self):
+        text = self.text()
+        if not text or len(text) > LIMIT:
+            if len(text) > LIMIT:
+                self.notice(f"{len(text):,} characters. Shorten to {LIMIT:,} or fewer.",
+                            "alert")
+            return
+        self.cancel()
+        try:
+            self.config = settings()
+            self.provider_var.set(self.config.service())
+        except TranslationError as error:
+            self.notice(str(error), "alert")
+            return
+        source = source_hint(text) if self.source == "auto" else self.source
+        if source == "auto" and self.config.service() == MEMORY:
+            source = han_hint(text)
+        self.update_source(source)
+        self.submit_button.configure(state="disabled")
+        self.hint()
+        if source == "auto":
+            self.request(0, source, "en")
+        else:
+            for index, target in enumerate(targets(source)):
+                self.request(index, source, target)
+
+    def request(self, index, source, target):
+        self.rows[index].prepare(target)
+        revision = self.revision
+        job = self.workers.submit(translate, self.text(), source, target, self.config)
+        self.pending.append(job)
+
+        def done(future, revision=revision, index=index, source=source):
+            self.dispatch(lambda: self.finish(revision, index, source, future))
+
+        job.add_done_callback(done)
+
+    def finish(self, revision, index, source, job):
+        if not self.alive or revision != self.revision:
+            return
+        if job in self.pending:
+            self.pending.remove(job)
+        try:
+            result = job.result()
+        except TranslationError as error:
+            self.rows[index].show_error()
+            self.notice(str(error), "alert")
+        else:
+            self.rows[index].show(result)
+            services = dict.fromkeys(row.value.provider for row in self.rows if row.value)
+            self.provider_var.set(" + ".join(services))
+            if result.source_reading and result.source_reading != self.text():
+                self.pronunciation_var.set(result.source_reading)
+            if source == "auto":
+                self.update_source(result.source)
+                self.request(1, result.source, targets(result.source)[1])
+        if not self.pending:
+            text = self.text()
+            self.submit_button.configure(
+                state="normal" if 0 < len(text) <= LIMIT else "disabled")
+            if all(row.value for row in self.rows):
+                self.hint()
+
+    # ---- speech ---------------------------------------------------------------
+    def listen(self, index):
+        if self.picking or index >= len(self.speakers):
+            return
+        if str(self.speakers[index].cget("state")) == "disabled":
+            return
+        if index == 0:
+            selected = ""
+            try:
+                if self.input.tag_ranges("sel"):
+                    selected = self.input.get("sel.first", "sel.last").strip()
+            except tk.TclError:
+                pass
+            text = selected or self.text()
+            language = self.detected
+            if language == "auto":
+                language = source_hint(text)
+                if language == "auto":
+                    language = han_hint(text)
+        else:
+            row = self.rows[index - 1]
+            if not row.value:
+                return
+            language = row.value.target
+            text = row.current_text()
+        if not text.strip():
+            return
+        self.speaker.toggle(index, language, text)
+
+    def _on_speak_key(self, index):
+        self.listen(index)
+        return "break"
+
+    def voice_changed(self, active, state, error):
+        for index, button in enumerate(self.speakers):
+            if active == index:
+                button.configure(text="Stop")
+            else:
+                button.configure(text="Speak")
+        if error:
+            self.notice(error, "alert")
+
+    # ---- keyboard shortcuts ---------------------------------------------------
+    def _on_enter(self, event):
+        if event.state & 0x0001:  # Shift+Enter inserts a newline.
+            return None
+        self.start()
+        return "break"
+
+    def _copy_shortcut(self, number):
+        if self.alive and number in (1, 2):
+            self.rows[number - 1].copy_text()
+        return "break"
+
+    def _use_shortcut(self, number):
+        if self.alive and number in (1, 2):
+            self.rows[number - 1].use()
+        return "break"
+
+    def _on_clear_key(self):
+        self.clear()
+        return "break"
+
+    # ---- screenshots and selection -------------------------------------------
+    def apply_selection(self):
+        if sys.platform in ("win32", "darwin"):
+            paste_key = "Command+V" if sys.platform == "darwin" else "Ctrl+V"
+            self.notice(f"Automatic selection is only available on Linux Wayland. "
+                        f"Press {paste_key} to paste.", "alert")
+            self.input.focus_set()
+            return
+        try:
+            raw = self.root.selection_get(selection="PRIMARY")
+        except tk.TclError:
+            raw = None
+        if raw and str(raw).strip():
+            self.fill(str(raw).strip(), submit=True)
+        else:
+            self.notice("No primary selection found. Paste with Ctrl+V.", "alert")
+            self.input.focus_set()
+
+    def capture(self, startup=False):
+        if self.picking:
+            return
+        self.picking = True
+        self.speaker.stop()
+        self.waiting = False
+        self.read_id += 1
+        was_visible = bool(self.root.winfo_viewable())
+        if was_visible:
+            self.root.withdraw()
+            self.root.update_idletasks()
+        try:
+            png = grab_region(root=self.root)
+        except CaptureError as error:
+            self.picking = False
+            self.root.deiconify()
+            self.notice(str(error), "alert")
+            self.input.focus_set()
+            return
+        except Exception as error:
+            self.picking = False
+            self.root.deiconify()
+            self.notice(f"Couldn’t capture the region: {error}", "alert")
+            self.input.focus_set()
+            return
+        self.picking = False
+        if png is None:
+            if was_visible or not startup:
+                self.root.deiconify()
+                self.input.focus_set()
+            else:
+                self.close()
+            return
+        self.root.deiconify()
+        self.fill("", submit=False)
+        try:
+            self.provider_var.set(settings().service())
+        except TranslationError as error:
+            self.notice(str(error), "alert")
+        self.notice("Reading text on this device…", "quiet")
+        request = self.read_id
+        work = self.workers.submit(recognize, png)
+        work.add_done_callback(
+            lambda future, request=request: self.dispatch(
+                lambda: self._recognized(request, future))
+        )
+
+    def _recognized(self, request, job):
+        if not self.alive or request != self.read_id:
+            return
+        try:
+            text = job.result()
+        except CaptureError as error:
+            self.notice(str(error), "alert")
+            return
+        except Exception as error:
+            self.notice(f"Local text recognition failed: {error}", "alert")
+            return
+        self.fill(text, submit=True)
+
+
+def _parse_args(argv):
+    args = list(argv)
+    return "--selection" in args, "--screen" in args
+
+
+def main(argv=None):
+    if tk is None or ttk is None:
+        raise SystemExit(
+            "Tk is not available in this Python installation. On Linux install "
+            "python3-tk; on Windows/macOS reinstall Python with Tcl/Tk support."
+        )
+    selection, screen = _parse_args(sys.argv[1:] if argv is None else argv)
+    enable_windows_dpi_awareness()
+    try:
+        root = tk.Tk()
+    except tk.TclError as error:
+        raise SystemExit(f"Could not open a Tk window (check the display server): {error}")
+    app = TranslatorApp(root)
+    if screen:
+        root.withdraw()
+        root.after(120, lambda: app.capture(startup=True))
+    elif selection:
+        root.after(120, app.apply_selection)
+    else:
+        app.input.focus_set()
+    root.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

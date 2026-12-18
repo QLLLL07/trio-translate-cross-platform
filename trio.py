@@ -7,8 +7,14 @@ import sys
 
 import gi
 gi.require_version("Gtk", "4.0")
-gi.require_version("GdkWayland", "4.0")
-from gi.repository import Gtk, Gdk, GdkWayland, GLib, Gio, Pango  # noqa: E402
+from gi.repository import Gtk, Gdk, GLib, Gio, Pango  # noqa: E402
+
+try:
+    gi.require_version("GdkWayland", "4.0")
+    from gi.repository import GdkWayland  # noqa: E402
+except (ImportError, ValueError):
+    # X11, other Wayland desktops and GTK builds without GdkWayland still run.
+    GdkWayland = None
 
 from capture import CaptureError, grab_region, recognize
 from speech import Speaker
@@ -249,7 +255,7 @@ class Window(Gtk.ApplicationWindow):
 
     def identify_surface(self, *_):
         surface = self.get_surface()
-        if isinstance(surface, GdkWayland.WaylandToplevel):
+        if GdkWayland is not None and isinstance(surface, GdkWayland.WaylandToplevel):
             surface.set_application_id(APP_ID)
 
     def text(self):
@@ -274,9 +280,19 @@ class Window(Gtk.ApplicationWindow):
             self.waiting = False
             GLib.timeout_add(65, self.read_selection, self.read_id)
 
+    def primary_clipboard(self):
+        getter = getattr(self.get_display(), "get_primary_clipboard", None)
+        return getter() if getter else None
+
     def read_selection(self, read_id):
         if read_id == self.read_id and self.is_active():
-            self.read_from(self.get_display().get_primary_clipboard(), True)
+            clipboard = self.primary_clipboard()
+            if clipboard is None:
+                if not self.get_clipboard().is_local():
+                    self.notice("Primary selection is only available on Linux Wayland. "
+                                "Press Ctrl+V to paste.", "alert")
+            else:
+                self.read_from(clipboard, True)
         return GLib.SOURCE_REMOVE
 
     def paste(self):

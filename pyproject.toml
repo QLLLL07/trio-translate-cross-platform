@@ -1,0 +1,25 @@
+[project]
+name = "trio-translate"
+version = "1.0.0"
+description = "Keyboard-driven translator for English, Japanese and Simplified Chinese"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "pykakasi==2.3.0",
+    "pypinyin==0.55.0",
+    "ipadic==1.0.0",
+    "fugashi==1.5.2",
+    "edge-tts==7.4.2",
+    "rapidocr==3.10.1",
+    "onnxruntime==1.32.0",
+    "jaconv>=0.3",
+    "Pillow>=10.0",
+]
+
+[project.optional-dependencies]
+# Linux+niri default front end. Install PyGObject with the system package
+# manager so it matches the system GTK 4 libraries.
+gtk = ["PyGObject"]
+
+# Run directly from the source checkout; this file only records Python and
+# dependency metadata and does not change the `python3 launch.py` workflow.

@@ -1,3 +1,5 @@
+# Python 3.11+ is required (uses the standard-library tomllib module).
+# Core translation, readings, speech and cross-platform Tk capture.
 pykakasi==2.3.0
 pypinyin==0.55.0
 ipadic==1.0.0
@@ -5,3 +7,11 @@ fugashi==1.5.2
 edge-tts==7.4.2
 rapidocr==3.10.1
 onnxruntime==1.32.0
+jaconv>=0.3
+Pillow>=10.0
+
+# Platform/system dependencies (not installed by pip):
+# - Linux GTK front end: Python 3.11+, GTK 4, PyGObject (python3-gi, gir1.2-gtk-4.0)
+# - Tk front end: Tk support (python3-tk on Linux; bundled with python.org on Windows/macOS)
+# - Audio playback: FFmpeg ffplay (Linux/Windows), afplay (built into macOS)
+# - Traditional-to-Simplified fallback: OpenCC (optional; a small table is built in)

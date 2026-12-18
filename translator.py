@@ -11,33 +11,24 @@ import re
 import shutil
 import subprocess
 import tomllib
-import sys
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import build_opener, ProxyHandler, Request
 
 from readings import reading
+from platforms import cooldown_path, settings_path, user_dir
 
 LANGUAGES = {"en": "English", "ja": "Japanese", "zh-CN": "Chinese"}
 LIMIT = 4500
 
 
+SETTINGS = settings_path()
+COOLDOWN = cooldown_path()
+
+
 def _user_dir(kind):
-    """Return a per-user application directory on every desktop platform."""
-    home = Path.home()
-    if sys.platform == "win32":
-        root = Path(os.getenv("APPDATA") or home / "AppData/Roaming")
-    elif sys.platform == "darwin":
-        root = home / "Library/Application Support"
-    elif kind == "cache":
-        root = Path(os.getenv("XDG_CACHE_HOME") or home / ".cache")
-    else:
-        root = Path(os.getenv("XDG_CONFIG_HOME") or home / ".config")
-    return root / "trio-translate"
-
-
-SETTINGS = _user_dir("config") / "settings.toml"
-COOLDOWN = _user_dir("cache") / "google-limited"
+    """Backward-compatible wrapper used by integrations and older scripts."""
+    return user_dir(kind)
 GOOGLE = "Google Translate"
 MEMORY = "MyMemory"
 ENDPOINT = "https://translate.googleapis.com/translate_a/single"
@@ -92,8 +83,7 @@ def targets(source):
 
 def settings(path=SETTINGS):
     try:
-        with path.open("rb") as file:
-            data = tomllib.load(file)
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
         fallback = data.get("proxy", "")
         provider = data.get("provider", "auto")
         if not isinstance(fallback, str) or provider not in ("auto", "google", "mymemory"):
@@ -145,7 +135,8 @@ def simplified(text):
     if command:
         try:
             result = subprocess.run([command, "-c", "t2s.json"], input=text,
-                                    text=True, capture_output=True, check=True, timeout=2)
+                                    text=True, encoding="utf-8", capture_output=True,
+                                    check=True, timeout=2)
             return result.stdout.strip() or text
         except (OSError, subprocess.SubprocessError):
             pass

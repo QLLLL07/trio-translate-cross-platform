@@ -12,6 +12,16 @@ from urllib.parse import parse_qs, urlsplit
 import install
 import translator as t
 
+try:
+    import fugashi  # noqa: F401
+    import ipadic  # noqa: F401
+    import jaconv  # noqa: F401
+    import pykakasi  # noqa: F401
+    import pypinyin  # noqa: F401
+    HAS_READINGS = True
+except ImportError:
+    HAS_READINGS = False
+
 
 def response(data):
     return BytesIO(json.dumps(data).encode())
@@ -45,6 +55,7 @@ class RoutingTests(unittest.TestCase):
                                      "auto", "en")
         self.assertEqual(result.source, "zh-CN")
 
+    @unittest.skipUnless(HAS_READINGS, "install requirements.txt for local reading dictionaries")
     def test_local_dictionary_readings(self):
         self.assertIn("nǐ hǎo", t.reading("你好", "zh-CN"))
         kana, latin = t.reading("今日はいい天気ですね。", "ja").splitlines()
