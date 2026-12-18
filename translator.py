@@ -1,7 +1,8 @@
-"""Translation and script detection for Trio Translate. No GUI dependencies."""
+"""Translation, backend selection and script detection. No GUI dependencies."""
 
 from dataclasses import dataclass, replace
 from html import unescape
+import importlib.util
 from time import time
 from http.client import HTTPException
 import json
@@ -20,6 +21,20 @@ from platforms import cooldown_path, settings_path, user_dir
 
 LANGUAGES = {"en": "English", "ja": "Japanese", "zh-CN": "Chinese"}
 LIMIT = 4500
+BACKENDS = ("auto", "online", "local")
+BACKEND_CHOICES = (
+    ("auto", "Auto (online, then local)"),
+    ("online", "Online"),
+    ("local", "Local (Argos)"),
+)
+SPEECH_MODES = ("auto", "local", "online", "off")
+SPEECH_CHOICES = (
+    ("auto", "Auto (system voice, then online)"),
+    ("local", "Local system voice"),
+    ("online", "Online (Edge TTS)"),
+    ("off", "Off"),
+)
+ONLINE_PROVIDERS = ("auto", "google", "mymemory")
 
 
 SETTINGS = settings_path()
@@ -31,6 +46,7 @@ def _user_dir(kind):
     return user_dir(kind)
 GOOGLE = "Google Translate"
 MEMORY = "MyMemory"
+ARGOS = "Argos Translate"
 ENDPOINT = "https://translate.googleapis.com/translate_a/single"
 
 _KANA = re.compile(r"[ぁ-ゖァ-ヺヽヾゝゞㇰ-ㇿｦ-ﾟ]")
@@ -49,12 +65,21 @@ class Translation:
     reading: str = ""
     source_reading: str = ""
     provider: str = GOOGLE
+    fallback: bool = False
 
 
 @dataclass(frozen=True)
 class Settings:
     proxy: str = ""
     provider: str = "auto"
+    backend: str = "auto"
+    speech: str = "auto"
+
+    def __post_init__(self):
+        # Accept newer aliases when Settings is built directly by integrations.
+        if self.provider in ("online", "local"):
+            object.__setattr__(self, "backend", self.provider)
+            object.__setattr__(self, "provider", "auto")
 
     def service(self):
         if self.provider == "mymemory":
@@ -81,21 +106,147 @@ def targets(source):
     return [code for code in LANGUAGES if code != source]
 
 
-def settings(path=SETTINGS):
+def _toml_string(value):
+    return json.dumps(value, ensure_ascii=False)
+
+
+def format_settings(config):
+    """Render settings in the documented TOML format."""
+    return (
+        "# Trio Translate settings\n"
+        "# Leave proxy empty for a direct connection. HTTPS_PROXY/HTTP_PROXY override it.\n"
+        f"proxy = {_toml_string(config.proxy)}\n"
+        "# Online translation service: \"auto\" (Google, then MyMemory on rate limits),\n"
+        "# \"google\" or \"mymemory\".\n"
+        f"provider = {_toml_string(config.provider)}\n"
+        "# Translation backend: \"auto\" (online, then local), \"online\" or \"local\".\n"
+        f"backend = {_toml_string(config.backend)}\n"
+        "# Speech backend: \"auto\" (system voice, then online), \"local\", \"online\" or \"off\".\n"
+        f"speech = {_toml_string(config.speech)}\n"
+    )
+
+
+def save_settings(config, path=None):
+    path = Path(path) if path is not None else SETTINGS
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(format_settings(config), encoding="utf-8")
+    except OSError as error:
+        reason = error.strerror or str(error)
+        raise TranslationError(f"Couldn’t save settings to {path}: {reason}") from None
+    return config
+
+
+def settings(path=None):
+    path = Path(path) if path is not None else SETTINGS
     try:
         data = tomllib.loads(path.read_text(encoding="utf-8"))
         fallback = data.get("proxy", "")
-        provider = data.get("provider", "auto")
-        if not isinstance(fallback, str) or provider not in ("auto", "google", "mymemory"):
+        if not isinstance(fallback, str):
+            raise ValueError
+        raw_provider = data.get("provider", "auto")
+        if not isinstance(raw_provider, str):
+            raise ValueError
+        if raw_provider in ("google", "mymemory"):
+            provider, default_backend = raw_provider, "online"
+        elif raw_provider == "auto":
+            provider, default_backend = "auto", "auto"
+        elif raw_provider in ("online", "local"):
+            provider, default_backend = "auto", raw_provider
+        else:
+            raise ValueError
+        raw_backend = data.get("backend", default_backend)
+        if raw_backend not in BACKENDS:
+            raise ValueError
+        raw_speech = data.get("speech", data.get("speech_backend", "auto"))
+        if raw_speech not in SPEECH_MODES:
             raise ValueError
     except FileNotFoundError:
-        fallback, provider = "", "auto"
+        fallback, provider, raw_backend, raw_speech = "", "auto", "auto", "auto"
     except (OSError, ValueError):
         raise TranslationError("Check trio-translate/settings.toml for invalid settings.") from None
-    # niri and interactive shells can have different environments.
+    # Explicit proxy environment variables take priority over the settings file.
     proxy = (os.getenv("https_proxy") or os.getenv("HTTPS_PROXY") or
              os.getenv("http_proxy") or os.getenv("HTTP_PROXY") or fallback)
-    return Settings(proxy, provider)
+    return Settings(proxy, provider, raw_backend, raw_speech)
+
+
+def _configured_proxy(path):
+    """Read only the proxy explicitly stored in settings.toml.
+
+    Runtime settings intentionally let environment variables override the file.
+    Saving a UI option must not turn that temporary environment override into a
+    persistent user setting.
+    """
+    try:
+        data = tomllib.loads(Path(path).read_text(encoding="utf-8"))
+    except (FileNotFoundError, OSError, ValueError):
+        return ""
+    value = data.get("proxy", "")
+    return value if isinstance(value, str) else ""
+
+
+def update_setting(key, value, path=None):
+    """Validate one option, persist it and return the updated Settings."""
+    target = Path(path) if path is not None else SETTINGS
+    config = settings(target)
+    # Keep environment proxy overrides ephemeral when writing another option.
+    config = replace(config, proxy=_configured_proxy(target))
+    if key == "backend":
+        if value not in BACKENDS:
+            raise TranslationError("Choose translation backend auto, online or local.")
+        config = replace(config, backend=value)
+    elif key == "provider":
+        if value not in ONLINE_PROVIDERS:
+            raise TranslationError("Choose online provider auto, google or mymemory.")
+        config = replace(config, provider=value)
+    elif key == "speech":
+        if value not in SPEECH_MODES:
+            raise TranslationError("Choose speech auto, local, online or off.")
+        config = replace(config, speech=value)
+    elif key == "proxy":
+        if not isinstance(value, str):
+            raise TranslationError("Proxy must be text, for example http://proxy:8080.")
+        config = replace(config, proxy=value)
+    else:
+        raise TranslationError(f"Unknown setting: {key}")
+    return save_settings(config, target)
+
+
+def local_available():
+    """True when the optional Argos Translate package can be imported."""
+    try:
+        return importlib.util.find_spec("argostranslate") is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def backend_status(config):
+    """Short user-facing status for the selected translation backend."""
+    if config.backend == "local":
+        return ARGOS if local_available() else "Local (Argos not installed)"
+    if config.backend == "online":
+        return config.service()
+    return f"{config.service()} (auto)"
+
+
+def request_source(text, source, config):
+    """Resolve ambiguous Han text for providers that cannot detect it themselves."""
+    if source != "auto":
+        return source
+    if config.backend == "local" or config.service() == MEMORY:
+        return han_hint(text)
+    return "auto"
+
+
+class TranslationBackend:
+    """Small common interface for online and offline translation backends."""
+
+    name = "backend"
+    kind = "online"
+
+    def translate(self, text, source, target, config):
+        raise NotImplementedError
 
 
 def parse_translation(data, source, target):
@@ -151,7 +302,9 @@ def simplified(text):
 
 def mymemory(opener, text, source, target):
     if source == "auto":
-        source = han_hint(text)
+        source = source_hint(text)
+        if source == "auto":
+            source = han_hint(text)
     if len(text.encode()) > 500 or "\n\n" in text:
         raise TranslationError("MyMemory accepts one short paragraph (500 UTF-8 bytes).")
     params = urlencode({"q": text, "langpair": f"{source}|{target}"})
@@ -171,40 +324,147 @@ def mymemory(opener, text, source, target):
     return Translation(source, target, translation, provider=MEMORY)
 
 
+class OnlineBackend(TranslationBackend):
+    name = "online"
+    kind = "online"
+
+    def translate(self, text, source, target, config):
+        service = config.service()
+        try:
+            opener = build_opener(ProxyHandler({"https": config.proxy} if config.proxy else {}))
+            if service == GOOGLE:
+                try:
+                    result = google(opener, text, source, target)
+                except HTTPError as error:
+                    if error.code not in (403, 429) or config.provider != "auto":
+                        raise
+                    error.close()
+                    # Share the cooldown across launches, without storing any text.
+                    try:
+                        COOLDOWN.parent.mkdir(parents=True, exist_ok=True)
+                        COOLDOWN.touch()
+                    except OSError:
+                        pass
+                    service = MEMORY
+            if service == MEMORY:
+                result = mymemory(opener, text, source, target)
+            return result
+        except HTTPError as error:
+            error.close()
+            if error.code in (403, 429):
+                raise TranslationError(f"{service} is limiting requests. Try again later.") from None
+            raise TranslationError(f"{service} returned HTTP {error.code}. Try again.") from None
+        except (HTTPException, OSError):
+            hint = "Check your connection and proxy settings." if config.proxy else "Check your internet connection."
+            raise TranslationError(f"Couldn’t reach {service}. {hint}") from None
+        except (ValueError, KeyError, TypeError, AttributeError):
+            raise TranslationError(f"Unexpected response from {service}. Try again later.") from None
+
+
+_ARGOS_CODES = {
+    "en": ("en",),
+    "ja": ("ja",),
+    "zh-CN": ("zh", "zh-cn", "zh_cn"),
+}
+
+
+def _load_argos():
+    try:
+        import argostranslate.translate as argos_translate
+    except (ImportError, OSError):
+        raise TranslationError(
+            "Local translation needs the optional Argos Translate package. Install it with "
+            "`pip install argostranslate`, add a language model, then try again. "
+            "Trio never downloads models automatically."
+        ) from None
+    return argos_translate
+
+
+def _argos_language(languages, code):
+    wanted = set(_ARGOS_CODES.get(code, (code.lower(),)))
+    for language in languages:
+        if str(getattr(language, "code", "")).lower() in wanted:
+            return language
+    return None
+
+
+def _argos_package_hint(source, target):
+    source_code = "zh" if source == "zh-CN" else source
+    target_code = "zh" if target == "zh-CN" else target
+    return f"translate-{source_code}_{target_code}"
+
+
+class ArgosBackend(TranslationBackend):
+    name = ARGOS
+    kind = "local"
+
+    def translate(self, text, source, target, config):
+        argos_translate = _load_argos()
+        if source == "auto":
+            source = source_hint(text)
+            if source == "auto":
+                source = han_hint(text)
+        try:
+            languages = argos_translate.get_installed_languages()
+        except Exception:
+            raise TranslationError(
+                "Argos Translate is installed but its local languages could not be read. "
+                "Reinstall the Argos language package and try again."
+            ) from None
+        source_language = _argos_language(languages, source)
+        target_language = _argos_language(languages, target)
+        translation = None
+        if source_language is not None and target_language is not None:
+            try:
+                translation = source_language.get_translation(target_language)
+            except Exception:
+                translation = None
+        if translation is None:
+            raise TranslationError(
+                f"No local Argos Translate model for {LANGUAGES[source]} → {LANGUAGES[target]}. "
+                f"Install the matching Argos language package (for example: `argospm update` then "
+                f"`argospm install {_argos_package_hint(source, target)}`), then try again. "
+                "Trio never downloads models automatically."
+            )
+        try:
+            translated = translation.translate(text)
+        except Exception:
+            raise TranslationError(
+                "Argos Translate couldn’t translate this text locally. "
+                "Try a shorter phrase or another language pair."
+            ) from None
+        translated = (translated or "").strip()
+        if not translated:
+            raise TranslationError("No translation came back. Try a shorter phrase.")
+        return Translation(source, target, translated, provider=ARGOS)
+
+
+ONLINE = OnlineBackend()
+LOCAL = ArgosBackend()
+
+
 def translate(text, source, target, config=Settings()):
     text = text.strip()
     if not text or len(text) > LIMIT:
         raise TranslationError(f"Enter between 1 and {LIMIT:,} characters.")
     if target not in LANGUAGES or source not in (*LANGUAGES, "auto") or target == source:
         raise TranslationError("Choose a different source language.")
-    service = config.service()
-    try:
-        opener = build_opener(ProxyHandler({"https": config.proxy} if config.proxy else {}))
-        if service == GOOGLE:
+    mode = config.backend
+    if mode not in BACKENDS:
+        raise TranslationError("Choose translation backend auto, online or local.")
+    if mode == "local":
+        result = LOCAL.translate(text, source, target, config)
+    elif mode == "online":
+        result = ONLINE.translate(text, source, target, config)
+    else:
+        try:
+            result = ONLINE.translate(text, source, target, config)
+        except TranslationError as online_error:
             try:
-                result = google(opener, text, source, target)
-            except HTTPError as error:
-                if error.code not in (403, 429) or config.provider != "auto":
-                    raise
-                error.close()
-                # Share the cooldown across launches, without storing any text.
-                try:
-                    COOLDOWN.parent.mkdir(parents=True, exist_ok=True)
-                    COOLDOWN.touch()
-                except OSError:
-                    pass
-                service = MEMORY
-        if service == MEMORY:
-            result = mymemory(opener, text, source, target)
-        return replace(result, reading=reading(result.text, target, result.reading),
-                       source_reading=reading(text, result.source, result.source_reading))
-    except HTTPError as error:
-        error.close()
-        if error.code in (403, 429):
-            raise TranslationError(f"{service} is limiting requests. Try again later.") from None
-        raise TranslationError(f"{service} returned HTTP {error.code}. Try again.") from None
-    except (HTTPException, OSError):
-        hint = "Check your connection and local proxy." if config.proxy else "Check your internet connection."
-        raise TranslationError(f"Couldn’t reach {service}. {hint}") from None
-    except (ValueError, KeyError, TypeError, AttributeError):
-        raise TranslationError(f"Unexpected response from {service}. Try again later.") from None
+                result = replace(LOCAL.translate(text, source, target, config), fallback=True)
+            except TranslationError as local_error:
+                raise TranslationError(
+                    f"{online_error} Local fallback unavailable: {local_error}"
+                ) from None
+    return replace(result, reading=reading(result.text, target, result.reading),
+                   source_reading=reading(text, result.source, result.source_reading))

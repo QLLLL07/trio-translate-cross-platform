@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Keyboard-driven GTK 4 translator for a Wayland desktop."""
+"""Keyboard-driven GTK 4 front end for Linux desktops."""
 
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -18,13 +18,17 @@ except (ImportError, ValueError):
 
 from capture import CaptureError, grab_region, recognize
 from speech import Speaker
-from translator import (LANGUAGES, LIMIT, MEMORY, TranslationError, han_hint,
-                        settings, source_hint, targets, translate)
+from translator import (BACKEND_CHOICES, LANGUAGES, LIMIT, SPEECH_CHOICES,
+                        Settings, TranslationError, backend_status, han_hint,
+                        request_source, settings, source_hint, targets, translate,
+                        update_setting)
 
 ROOT = Path(__file__).resolve().parent
 APP_ID = "local.trio.Translate"
 SYMBOLS = {"en": "A", "ja": "あ", "zh-CN": "汉"}
 NAMES = {**LANGUAGES, "zh-CN": "Simplified Chinese"}
+BACKEND_LABEL_BY_CODE = dict(BACKEND_CHOICES)
+SPEECH_LABEL_BY_CODE = dict(SPEECH_CHOICES)
 KEY_ENTER = (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_ISO_Enter)
 SPEAK_KEYS = (Gdk.KEY_F1, Gdk.KEY_F2, Gdk.KEY_F3)
 
@@ -155,6 +159,14 @@ class Window(Gtk.ApplicationWindow):
         self.source = "auto"
         self.detected = "auto"
         self.picking = False
+        self.config = Settings()
+        self.config_error = ""
+        try:
+            self.config = settings()
+        except TranslationError as error:
+            self.config_error = str(error)
+        self.backend_buttons = {}
+        self.speech_buttons = {}
         self.speaker = Speaker(self.voice_changed)
         self.revision = 0
         self.read_id = 0
@@ -174,10 +186,31 @@ class Window(Gtk.ApplicationWindow):
         header.append(label("Trio Translate", "title"))
         self.spinner = Gtk.Spinner()
         header.append(self.spinner)
-        self.provider = Gtk.Label(label="Google Translate", css_classes=["quiet"],
-                                  tooltip_text="Auto uses MyMemory if Google limits requests. "
-                                               "Set a fixed provider in settings.toml.")
+        self.provider = Gtk.Label(label=backend_status(Settings()), css_classes=["quiet"],
+                                  tooltip_text="Current translation backend and online service.")
         header.append(self.provider)
+        self.options = Gtk.MenuButton(tooltip_text="Translation and speech options",
+                                      focus_on_click=False)
+        self.options.add_css_class("options")
+        self.options.set_child(Gtk.Image.new_from_icon_name("emblem-system-symbolic"))
+        menu = column(6, "options-menu")
+        menu.append(label("Translation", "name"))
+        for code, text in BACKEND_CHOICES:
+            button = Gtk.Button(label=text)
+            button.add_css_class("option")
+            button.connect("clicked", lambda _button, value=code: self.choose_backend(value))
+            self.backend_buttons[code] = button
+            menu.append(button)
+        menu.append(Gtk.Separator(css_classes=["divider"]))
+        menu.append(label("Speech", "name"))
+        for code, text in SPEECH_CHOICES:
+            button = Gtk.Button(label=text)
+            button.add_css_class("option")
+            button.connect("clicked", lambda _button, value=code: self.choose_speech(value))
+            self.speech_buttons[code] = button
+            menu.append(button)
+        self.options.set_popover(Gtk.Popover(child=menu, has_arrow=False))
+        header.append(self.options)
         close = icon_button("window-close", "Close (Esc)", self.close)
         close.add_css_class("close")
         header.append(close)
@@ -251,7 +284,10 @@ class Window(Gtk.ApplicationWindow):
         self.connect_after("map", self.identify_surface)
         self.connect("notify::is-active", self.activated)
         self.get_clipboard().connect("changed", self.ownership_changed)
+        self.apply_config_ui()
         self.edited()
+        if self.config_error:
+            self.notice(self.config_error, "alert")
 
     def identify_surface(self, *_):
         surface = self.get_surface()
@@ -266,9 +302,12 @@ class Window(Gtk.ApplicationWindow):
             return
         self.clear()
         try:
-            self.provider.set_label(settings().service())
+            self.config = settings()
+            self.config_error = ""
         except TranslationError as error:
+            self.config_error = str(error)
             self.notice(str(error), "alert")
+        self.apply_config_ui()
         self.waiting = selection
         self.present()
         self.editor.grab_focus()
@@ -489,6 +528,42 @@ class Window(Gtk.ApplicationWindow):
                 return GLib.SOURCE_REMOVE
             self.notice_id = GLib.timeout_add(1800, reset)
 
+    def apply_config_ui(self):
+        self.provider.set_label(backend_status(self.config))
+        self.provider.set_tooltip_text(
+            "Translation backend: " +
+            BACKEND_LABEL_BY_CODE.get(self.config.backend, self.config.backend))
+        for code, text in BACKEND_CHOICES:
+            self.backend_buttons[code].set_label(
+                ("✓ " if self.config.backend == code else "   ") + text)
+        for code, text in SPEECH_CHOICES:
+            self.speech_buttons[code].set_label(
+                ("✓ " if self.config.speech == code else "   ") + text)
+
+    def choose_backend(self, code):
+        self.options.popdown()
+        try:
+            self.config = update_setting("backend", code)
+        except TranslationError as error:
+            self.notice(str(error), "alert")
+            return
+        self.apply_config_ui()
+        self.notice(f"Translation backend: {BACKEND_LABEL_BY_CODE[code]}", "quiet")
+        self.focus_editor()
+        if self.text():
+            self.start()
+
+    def choose_speech(self, code):
+        self.options.popdown()
+        try:
+            self.config = update_setting("speech", code)
+        except TranslationError as error:
+            self.notice(str(error), "alert")
+            return
+        self.apply_config_ui()
+        self.notice(f"Speech: {SPEECH_LABEL_BY_CODE[code]}", "quiet")
+        self.focus_editor()
+
     def hint(self):
         if self.source == "auto" and source_hint(self.text()) == "auto":
             self.notice("Shared characters? Choose the source above.", "quiet")
@@ -532,14 +607,13 @@ class Window(Gtk.ApplicationWindow):
         self.hint()
         try:
             self.config = settings()
-            self.provider.set_label(self.config.service())
+            self.apply_config_ui()
         except TranslationError as error:
             self.notice(str(error), "alert")
             return
         text = self.text()
         source = source_hint(text) if self.source == "auto" else self.source
-        if source == "auto" and self.config.service() == MEMORY:
-            source = han_hint(text)
+        source = request_source(text, source, self.config)
         self.update_source(source)
         self.submit.set_sensitive(False)
         self.spinner.start()
@@ -587,7 +661,12 @@ class Window(Gtk.ApplicationWindow):
             self.spinner.stop()
             self.submit.set_sensitive(True)
             if all(row.value for row in self.rows):
-                self.hint()
+                if any(getattr(row.value, "fallback", False) for row in self.rows):
+                    used = dict.fromkeys(row.value.provider for row in self.rows if row.value)
+                    self.notice("Online translation failed; using local " +
+                                " + ".join(used) + ".", "quiet")
+                else:
+                    self.hint()
             elif not any(row.value for row in self.rows):
                 self.results.set_visible(False)
         return GLib.SOURCE_REMOVE

@@ -16,7 +16,9 @@ import sys
 import tempfile
 from threading import Lock, current_thread, main_thread
 
-TOOLS = Path(__file__).resolve().parent / ".tools"
+from platforms import tools_dir
+
+TOOLS = tools_dir()
 _OCR_LOCK = Lock()
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
@@ -470,6 +472,11 @@ def recognize(png):
         with _OCR_LOCK:
             result = _engine()(png)
             lines = [line.strip() for line in (result.txts or ()) if line.strip()]
+    except ImportError:
+        raise CaptureError(
+            "Local text recognition needs the optional OCR packages. Install them with "
+            "`pip install rapidocr onnxruntime` and try again."
+        ) from None
     except Exception as error:
         raise CaptureError("Local text recognition failed. Try another region.") from error
     if not lines:

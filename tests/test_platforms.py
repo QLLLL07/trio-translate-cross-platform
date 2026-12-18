@@ -27,6 +27,8 @@ class PlatformPathTests(TestCase):
                              Path("/xdg/config/trio-translate/settings.toml"))
             self.assertEqual(platforms.cooldown_path(),
                              Path("/xdg/cache/trio-translate/google-limited"))
+            self.assertEqual(platforms.tools_dir(),
+                             Path("/xdg/data/trio-translate/tools"))
 
     def test_linux_legacy_defaults_unchanged(self):
         with patch.object(platforms.sys, "platform", "linux"), \

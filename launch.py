@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Platform dispatcher for Trio Translate.
 
-Linux defaults to the existing GTK 4 front end and only falls back to Tk when
-GTK/GI cannot be imported.  Windows and macOS use the Tk front end directly.
+Linux prefers the optional GTK 4 front end and falls back to Tk when GTK/GI
+cannot be imported.  Windows and macOS use the Tk front end directly.
 """
 
 from pathlib import Path

@@ -33,6 +33,10 @@ window.trio {
 .trio popover contents { padding: 5px; background: #fff; border: 1px solid #d5dfdf; }
 .trio popover button { background: transparent; color: #213941; font-weight: 500; padding: 5px 12px; }
 .trio popover button:hover { background: #e3f2ee; }
+.trio .options-menu { padding: 7px; min-width: 250px; }
+.trio .options-menu .name { font-size: 12px; font-weight: 700; color: #586e77; margin: 3px 4px 1px; }
+.trio .options-menu .option { padding: 5px 8px; font-weight: 450; }
+.trio .options-menu .divider { margin: 4px 4px; min-height: 1px; }
 .trio .action { background: #086b61; color: white; font-weight: 700; padding: 5px 15px; border-radius: 9px; }
 .trio .action:hover { background: #075851; color: white; }
 .trio .action:disabled { background: #e3ecec; color: #718789; }

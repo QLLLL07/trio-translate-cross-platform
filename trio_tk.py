@@ -8,8 +8,10 @@ from pathlib import Path
 
 from capture import CaptureError, enable_windows_dpi_awareness, grab_region, recognize
 from speech import TkSpeaker
-from translator import (LANGUAGES, LIMIT, MEMORY, TranslationError, han_hint,
-                        settings, source_hint, targets, translate)
+from translator import (BACKEND_CHOICES, LANGUAGES, LIMIT, SPEECH_CHOICES,
+                        Settings, TranslationError, backend_status, han_hint,
+                        request_source, settings, source_hint, targets, translate,
+                        update_setting)
 
 try:
     import tkinter as tk
@@ -30,6 +32,10 @@ LANGUAGE_CHOICES = [
 ]
 CHOICE_BY_LABEL = dict(LANGUAGE_CHOICES)
 LABEL_BY_CODE = {code: label for code, label in LANGUAGE_CHOICES}
+BACKEND_LABEL_BY_CODE = dict(BACKEND_CHOICES)
+BACKEND_CODE_BY_LABEL = {label: code for code, label in BACKEND_CHOICES}
+SPEECH_LABEL_BY_CODE = dict(SPEECH_CHOICES)
+SPEECH_CODE_BY_LABEL = {label: code for code, label in SPEECH_CHOICES}
 
 
 def _clipboard_failure_message():
@@ -152,7 +158,12 @@ class TranslatorApp:
         self.root.minsize(520, 480)
         self.source = "auto"
         self.detected = "auto"
-        self.config = None
+        self.config = Settings()
+        self.config_error = ""
+        try:
+            self.config = settings()
+        except TranslationError as error:
+            self.config_error = str(error)
         self.revision = 0
         self.read_id = 0
         self.picking = False
@@ -167,17 +178,39 @@ class TranslatorApp:
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.root.bind("<Escape>", self._on_escape)
         self._build_ui()
+        self._apply_config_ui()
         self.root.after(40, self._drain)
         self.update_source("auto")
         self.edited()
+        if self.config_error:
+            self.notice(self.config_error, "alert")
 
     def _build_ui(self):
         header = ttk.Frame(self.root, padding=(12, 10, 12, 4))
         header.pack(fill="x")
         ttk.Label(header, text=APP_TITLE, font=("TkDefaultFont", 14, "bold")).pack(side="left")
-        self.provider_var = tk.StringVar(value="Google Translate")
+        self.provider_var = tk.StringVar(value=backend_status(Settings()))
         ttk.Label(header, textvariable=self.provider_var,
                   foreground="#5b6670").pack(side="right")
+
+        options = ttk.Frame(self.root, padding=(12, 0, 12, 4))
+        options.pack(fill="x")
+        ttk.Label(options, text="Translation:").pack(side="left")
+        self.backend_var = tk.StringVar()
+        self.backend_box = ttk.Combobox(
+            options, textvariable=self.backend_var, state="readonly", width=28,
+            values=[label for _code, label in BACKEND_CHOICES],
+        )
+        self.backend_box.pack(side="left", padx=(6, 12))
+        self.backend_box.bind("<<ComboboxSelected>>", self._on_backend_selected)
+        ttk.Label(options, text="Speech:").pack(side="left")
+        self.speech_var = tk.StringVar()
+        self.speech_box = ttk.Combobox(
+            options, textvariable=self.speech_var, state="readonly", width=28,
+            values=[label for _code, label in SPEECH_CHOICES],
+        )
+        self.speech_box.pack(side="left", padx=(6, 0))
+        self.speech_box.bind("<<ComboboxSelected>>", self._on_speech_selected)
 
         toolbar = ttk.Frame(self.root, padding=(12, 4))
         toolbar.pack(fill="x")
@@ -313,6 +346,37 @@ class TranslatorApp:
         else:
             self.notice("Shift+Enter for a new line; Ctrl/⌘+V pastes.", "quiet")
 
+    def _apply_config_ui(self):
+        self.backend_var.set(BACKEND_LABEL_BY_CODE.get(self.config.backend, ""))
+        self.speech_var.set(SPEECH_LABEL_BY_CODE.get(self.config.speech, ""))
+        self.provider_var.set(backend_status(self.config))
+
+    def _on_backend_selected(self, _event=None):
+        code = BACKEND_CODE_BY_LABEL.get(self.backend_var.get())
+        if code:
+            self._change_option("backend", code)
+
+    def _on_speech_selected(self, _event=None):
+        code = SPEECH_CODE_BY_LABEL.get(self.speech_var.get())
+        if code:
+            self._change_option("speech", code)
+
+    def _change_option(self, key, value):
+        try:
+            self.config = update_setting(key, value)
+        except TranslationError as error:
+            self.notice(str(error), "alert")
+            self._apply_config_ui()
+            return False
+        self._apply_config_ui()
+        if key == "backend":
+            self.notice(f"Translation backend: {BACKEND_LABEL_BY_CODE[value]}", "quiet")
+            if self.text():
+                self.start()
+        else:
+            self.notice(f"Speech: {SPEECH_LABEL_BY_CODE[value]}", "quiet")
+        return True
+
     def text(self):
         return self.input.get("1.0", "end-1c").strip()
 
@@ -439,13 +503,12 @@ class TranslatorApp:
         self.cancel()
         try:
             self.config = settings()
-            self.provider_var.set(self.config.service())
+            self._apply_config_ui()
         except TranslationError as error:
             self.notice(str(error), "alert")
             return
         source = source_hint(text) if self.source == "auto" else self.source
-        if source == "auto" and self.config.service() == MEMORY:
-            source = han_hint(text)
+        source = request_source(text, source, self.config)
         self.update_source(source)
         self.submit_button.configure(state="disabled")
         self.hint()
@@ -490,7 +553,12 @@ class TranslatorApp:
             self.submit_button.configure(
                 state="normal" if 0 < len(text) <= LIMIT else "disabled")
             if all(row.value for row in self.rows):
-                self.hint()
+                if any(getattr(row.value, "fallback", False) for row in self.rows):
+                    used = dict.fromkeys(row.value.provider for row in self.rows if row.value)
+                    self.notice("Online translation failed; using local " +
+                                " + ".join(used) + ".", "quiet")
+                else:
+                    self.hint()
 
     # ---- speech ---------------------------------------------------------------
     def listen(self, index):
@@ -609,7 +677,8 @@ class TranslatorApp:
         self.root.deiconify()
         self.fill("", submit=False)
         try:
-            self.provider_var.set(settings().service())
+            self.config = settings()
+            self._apply_config_ui()
         except TranslationError as error:
             self.notice(str(error), "alert")
         self.notice("Reading text on this device…", "quiet")

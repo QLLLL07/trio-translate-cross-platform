@@ -9,17 +9,26 @@ dependencies = [
     "pypinyin==0.55.0",
     "ipadic==1.0.0",
     "fugashi==1.5.2",
-    "edge-tts==7.4.2",
-    "rapidocr==3.10.1",
-    "onnxruntime==1.32.0",
     "jaconv>=0.3",
     "Pillow>=10.0",
 ]
 
 [project.optional-dependencies]
-# Linux+niri default front end. Install PyGObject with the system package
-# manager so it matches the system GTK 4 libraries.
+# Linux GTK front end. Install PyGObject with the system package manager so it
+# matches the system GTK 4 libraries; Tk works as the cross-platform fallback.
 gtk = ["PyGObject"]
+# Offline translation with user-installed Argos Translate language packages.
+offline = ["argostranslate>=1.9"]
+# Online Edge TTS speech (system voices are used first in auto mode).
+speech = ["edge-tts==7.4.2"]
+# Local screenshot OCR.
+ocr = ["rapidocr==3.10.1", "onnxruntime==1.32.0"]
+all = [
+    "argostranslate>=1.9",
+    "edge-tts==7.4.2",
+    "rapidocr==3.10.1",
+    "onnxruntime==1.32.0",
+]
 
 # Run directly from the source checkout; this file only records Python and
 # dependency metadata and does not change the `python3 launch.py` workflow.

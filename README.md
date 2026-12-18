@@ -1,18 +1,14 @@
 # Trio Translate
 
-Trio Translate is a keyboard-driven translator for **English, Japanese and Simplified Chinese**. Type or paste text and it shows translations into the other two languages, with reading hints for Japanese and Chinese. It can also translate text you have selected on Linux + niri, capture a region of the screen and recognize the text locally, copy results, and read text aloud.
+Trio Translate is a keyboard-driven translator for **English, Japanese and Simplified Chinese**. Type or paste text and it shows translations into the other two languages, with local reading hints for Japanese and Chinese. It can also capture a region of the screen and recognize text locally, copy results, and read text aloud. It runs on **Windows, macOS and Linux** with the Tk window as the common interface; on Linux, GTK 4 is an optional front end.
 
-On Linux, Trio uses the GTK 4 window by default when GTK 4 / PyGObject is available and falls back to the Tk window when it is not. Windows and macOS use the Tk window. All versions share the same translation, readings, screen capture, speech and clipboard features.
-
-The repository includes Windows and macOS launchers and platform-specific paths, but the automated tests simulate platform behavior. This README does not claim that the Windows or macOS paths have been validated on real Windows or macOS hardware.
+Translation uses online services (Google Translate and MyMemory) by default. If you install the optional offline Argos Translate backend and matching language packages, you can also translate completely offline. Speech uses system voices when available (macOS `say`, Windows PowerShell SAPI, Linux `espeak`/`espeak-ng`), with Microsoft Edge TTS as an optional online voice. User-selectable **Auto**, **Online**, **Local** and **Off** modes let you control both.
 
 ![Japanese text from a screen capture, with pronunciation buttons for the input and both translations](preview.png)
 
-## Quick start (shortest working installation path)
+## Quick start
 
-You need **Python 3.11 or newer** and a graphical toolkit: GTK 4 / PyGObject or Tk on Linux, and Tk on Windows and macOS. Python from python.org includes Tk; on Linux, install Tk with your package manager if needed (for example `python3-tk` on Debian/Ubuntu). Details and package names are below.
-
-From the project folder, the shortest way to run Trio without installing desktop launchers:
+You need **Python 3.11 or newer** and a graphical toolkit: Tk on Windows, macOS and Linux (GTK 4 / PyGObject is optional on Linux). Python from python.org includes Tk; on Linux install Tk with your package manager if needed (for example `python3-tk` on Debian/Ubuntu).
 
 **Linux and macOS**
 
@@ -30,7 +26,18 @@ py -3 -m venv .venv
 .\launch.cmd
 ```
 
-The quick start runs directly from the source folder and does not create application or desktop launchers. The platform sections below add niri shortcuts, desktop entries, a Windows launcher and a macOS app, and explain optional screen-capture and speech tools.
+`requirements.txt` installs the core translation and reading packages plus Pillow for Windows screen capture. Optional features can be added to the same `.venv`:
+
+```sh
+# Online Edge TTS speech and local screenshot OCR
+.venv/bin/python -m pip install edge-tts rapidocr onnxruntime
+# Offline translation backend (then install language models as shown below)
+.venv/bin/python -m pip install argostranslate
+```
+
+On Windows use `.venv\Scripts\python -m pip install ...` for the same commands.
+
+The quick start runs directly from the source folder and does not create application or desktop launchers. The platform sections below add desktop entries, a Windows launcher and a macOS app, and explain optional screen-capture and speech tools.
 
 Keep the project folder in place after installing a launcher: the launchers point back to this folder. Paths containing spaces and non-ASCII characters are supported.
 
@@ -38,11 +45,11 @@ Keep the project folder in place after installing a launcher: the launchers poin
 
 ### Python 3.11 or newer
 
-Trio requires **Python 3.11+** and checks this when it starts. On Windows, check `py -3 --version`; if it is older than 3.11, use a specific version such as `py -3.12`. On macOS and Linux, use `python3 --version` and make sure it is 3.11 or newer.
+Trio requires **Python 3.11+** and checks this when it starts. On Windows check `py -3 --version`; if it is older than 3.11, use a specific version such as `py -3.12`. On macOS and Linux use `python3 --version`.
 
 ### Python packages
 
-Install the Python dependencies from `requirements.txt` in a virtual environment as shown in the quick start:
+Install the core requirements in a virtual environment as shown in the quick start:
 
 ```sh
 .venv/bin/python -m pip install -r requirements.txt
@@ -50,64 +57,26 @@ Install the Python dependencies from `requirements.txt` in a virtual environment
 
 On Windows use `.venv\Scripts\python -m pip install -r requirements.txt`.
 
-`pyproject.toml` records the same project metadata and dependencies; `requirements.txt` is the file used by the commands in this README. The packages cover translation readings (`pykakasi`, `pypinyin`, `ipadic`, `fugashi`, `jaconv`), local text recognition (`rapidocr`, `onnxruntime`), online speech (`edge-tts`) and Windows screen capture (`Pillow`). No account or API key is needed.
+`requirements.txt` and `pyproject.toml` record the same core metadata and dependencies. The core packages cover local reading hints (`pykakasi`, `pypinyin`, `ipadic`, `fugashi`, `jaconv`) and Windows screen capture (`Pillow`). `pyproject.toml` also declares optional extras: `offline` (Argos Translate), `speech` (Edge TTS), `ocr` (RapidOCR and ONNX Runtime), `gtk` (PyGObject on Linux) and `all`. No account or API key is needed.
 
 ### Graphical toolkit
 
-- **Linux (GTK window, recommended on Linux + niri):** install GTK 4 and PyGObject with your system package manager. On Debian/Ubuntu these are `python3-gi` and `gir1.2-gtk-4.0`. Creating `.venv` with `--system-site-packages` lets Trio see these system packages.
-- **Linux (Tk window, fallback):** install Tk support, for example `python3-tk` on Debian/Ubuntu or `tk` on Arch/Fedora. Trio uses the Tk window with a message if GTK 4 / PyGObject cannot be loaded.
-- **Windows:** use Python from python.org, which includes Tk. If Tk is missing, reinstall Python with Tcl/Tk support.
-- **macOS:** the python.org installer includes Tk. With Homebrew Python, run `brew install python-tk`.
+- **Windows and macOS:** use the Tk front end. Python from python.org includes Tk. On macOS with Homebrew Python, run `brew install python-tk`.
+- **Linux (Tk, always available fallback):** install Tk support, for example `python3-tk` on Debian/Ubuntu or `tk` on Arch/Fedora.
+- **Linux (GTK 4, optional):** install GTK 4 and PyGObject with your system package manager. On Debian/Ubuntu these are `python3-gi` and `gir1.2-gtk-4.0`. Creating `.venv` with `--system-site-packages` lets Trio see these system packages. If GTK cannot be loaded, the launcher prints a message and uses the Tk window.
 
 ### Optional external tools
 
-- **Screen capture:** `slurp` and `grim` on niri/other Wayland sessions, or a desktop tool such as `gnome-screenshot`, `maim`, `xfce4-screenshooter` or `spectacle` on other Linux desktops. macOS uses the built-in `screencapture`; Windows needs no extra capture program beyond `Pillow` from the Python requirements.
-- **Speech playback:** FFmpeg's `ffplay` on Linux and Windows; macOS uses the built-in `afplay` first, with `ffplay` optional.
-- **Traditional to Simplified Chinese conversion (optional):** the MyMemory fallback can use the `opencc` command when installed (or the path set in `OPENCC_BIN`); a small built-in table is used otherwise.
+- **Offline translation:** the optional Python package `argostranslate` plus at least one language package installed through Argos. Trio never downloads models automatically.
+- **Local speech:** `espeak-ng` or `espeak` on Linux, built-in `say` on macOS, and Windows PowerShell SAPI on Windows. These need no extra cloud service.
+- **Online speech:** `edge-tts` from the optional extras, plus an audio player: FFmpeg's `ffplay` on Linux/Windows, macOS built-in `afplay`, or another player set with `TRIO_AUDIO_PLAYER`.
+- **Screen capture:** `slurp` and `grim` on niri/wlroots Wayland sessions, or `gnome-screenshot`, `maim`, `xfce4-screenshooter` or `spectacle` on other Linux desktops. macOS uses built-in `screencapture`; Windows uses Pillow from the core requirements.
+- **Local text recognition:** the optional OCR packages `rapidocr` and `onnxruntime`. Without them, translation, readings and speech still work and screen capture shows an install hint.
+- **Traditional to Simplified Chinese conversion (optional):** MyMemory results can use the `opencc` command when installed (or the path set in `OPENCC_BIN`); a small built-in table is used otherwise.
 
-## Linux + niri
+## Platform install and launch
 
-### Install
-
-```sh
-python3 -m venv --system-site-packages .venv
-.venv/bin/python -m pip install -r requirements.txt
-.venv/bin/python install.py
-```
-
-System packages for the preferred experience: GTK 4 / PyGObject, `slurp` and `grim` for the screen shortcut, and FFmpeg (`ffplay`) for speech. Tk (`python3-tk`) is useful as a fallback if GTK cannot be loaded. Noto CJK fonts are recommended so Japanese and Chinese text displays cleanly.
-
-Run `install.py` with `--dry-run` first to print planned changes without modifying files.
-
-`install.py` does the following on Linux + niri:
-
-- Patches `$XDG_CONFIG_HOME/niri/config.kdl` (default `~/.config/niri/config.kdl`) with **Super+Shift+T** (`--selection`), **Super+Shift+S** (`--screen`), and a floating window rule for Trio. It validates the edited file with `niri validate` before replacing the original, preserves other bindings, and saves a backup of the previous file in `$XDG_STATE_HOME/trio-translate/` (default `~/.local/state/trio-translate/`).
-- Uses `slurp` and `grim` from `PATH` when available. If either is missing, it tries to download and verify Arch packages into `.tools/` (this needs `pacman`, `curl` and `bsdtar`). On non-Arch systems, install `slurp` and `grim` with your package manager before running the installer.
-- Creates the launcher `~/.local/bin/trio-translate` as a link to `<project>/launch` and the desktop entry `$XDG_DATA_HOME/applications/local.trio.Translate.desktop` (default `~/.local/share/applications/local.trio.Translate.desktop`).
-- Creates `$XDG_CONFIG_HOME/trio-translate/settings.toml` only if it does not already exist, with `proxy = "http://127.0.0.1:10808"` as the existing local fallback.
-- Refuses to overwrite unrelated files at those launcher locations. If it cannot find the niri `binds {` section, it leaves the niri configuration unchanged.
-
-### Launch
-
-- Select text in any application and press **Super+Shift+T** (Super is usually the Windows key). Trio opens the floating window and translates the current Wayland selection into the other two languages.
-- If an application does not share highlighted text, copy it with **Ctrl+C**, open Trio, paste with **Ctrl+V**, and press **Enter**.
-- Press **Super+Shift+S** to select a screen region, recognize the text locally and translate it.
-- Open **Trio Translate** from the application launcher, or run `trio-translate` for an empty editor.
-- From the project folder, `./launch` starts Trio directly. `trio-translate --selection` and `trio-translate --screen` start the corresponding workflows.
-
-The Linux launcher uses the GTK 4 window by default. If GTK 4 / PyGObject cannot be loaded, it prints a message and uses the Tk window instead.
-
-### Uninstall
-
-```sh
-.venv/bin/python install.py --uninstall
-```
-
-This removes the shortcuts and floating window rule from `config.kdl` (validating and backing up the change first), the desktop entry, and `~/.local/bin/trio-translate`. It leaves the project files, `.venv`, local `.tools/`, settings, and backups in place.
-
-## Other Linux desktops
-
-### Install
+### Linux
 
 ```sh
 python3 -m venv --system-site-packages .venv
@@ -115,40 +84,29 @@ python3 -m venv --system-site-packages .venv
 .venv/bin/python install.py
 ```
 
-If no niri configuration exists at `$XDG_CONFIG_HOME/niri/config.kdl` (default `~/.config/niri/config.kdl`), the installer only creates user-level files:
+Run `install.py --dry-run` first to print planned changes without modifying files. On Linux the installer creates only per-user files:
 
 - `~/.local/bin/trio-translate` (a link to `<project>/launch`)
 - `$XDG_DATA_HOME/applications/local.trio.Translate.desktop` (default `~/.local/share/applications/local.trio.Translate.desktop`)
-- `$XDG_CONFIG_HOME/trio-translate/settings.toml` (default `~/.config/trio-translate/settings.toml`) if missing, with `proxy = ""` (direct connection)
+- `$XDG_CONFIG_HOME/trio-translate/settings.toml` (default `~/.config/trio-translate/settings.toml`) only if it does not exist. New installs always use `proxy = ""` (direct connection).
 
-It never edits desktop shortcuts or niri configuration in this mode. Add your own shortcuts for `trio-translate`, `trio-translate --selection` and `trio-translate --screen` in your desktop settings if desired. `--dry-run` prints planned changes without modifying files.
+It refuses to overwrite unrelated files at those launcher locations. If no niri configuration exists, it never touches desktop shortcuts; add your own shortcuts for `trio-translate`, `trio-translate --selection` and `trio-translate --screen` in your desktop settings if desired.
 
-For the best experience, install GTK 4 / PyGObject or Tk, plus one screen-capture tool for your desktop:
+Launch from the application launcher, run `trio-translate` in a terminal, or run `./launch` from the project folder. On Linux, `--selection` tries to read the current primary selection (highlighted text) and translate it; if no selection is available, copy and paste instead. `--screen` starts region capture immediately. Trio uses the optional GTK 4 window when PyGObject is available, otherwise it prints a message and uses the Tk window.
 
-- **Wayland / wlroots sessions:** `slurp` and `grim` are tried first when available.
-- **X11, GNOME and KDE/Plasma:** Trio tries `gnome-screenshot`, `maim`, `xfce4-screenshooter` and `spectacle` in that order. Install at least one. Interactive `xdg-desktop-portal` capture is not called automatically.
-- **Speech:** install FFmpeg (`ffplay`).
+Uninstall with `.venv/bin/python install.py --uninstall`. This removes the launcher and desktop entry; project files, `.venv`, settings and any tools under the user data directory remain.
 
-### Launch
+#### Linux + niri (optional integration)
 
-- Open **Trio Translate** from the application launcher, or run `trio-translate` in a terminal.
-- From the project folder, run `./launch` (or `.venv/bin/python launch.py`).
-- On Linux, `--selection` tries to read the current primary selection (highlighted text) and translate it; if no selection is available, copy and paste instead.
-- `--screen` starts region capture immediately.
+If `$XDG_CONFIG_HOME/niri/config.kdl` exists, `install.py` also offers the existing niri integration:
 
-Trio uses the GTK 4 window when GTK 4 / PyGObject is available; otherwise it prints a message and uses the Tk window. On Linux, install `python3-tk` (Debian/Ubuntu) or the equivalent Tk package if you want the fallback.
+- Patches `config.kdl` with **Super+Shift+T** (`--selection`), **Super+Shift+S** (`--screen`) and a floating window rule for Trio. It validates the edited file with `niri validate`, preserves other bindings, and saves a backup in `$XDG_STATE_HOME/trio-translate/` (default `~/.local/state/trio-translate/`).
+- Uses `slurp` and `grim` from `PATH` when available. If either is missing and the Arch tools `pacman`, `curl` and `bsdtar` exist, it may fetch and verify those packages into the user data tools directory (`$XDG_DATA_HOME/trio-translate/tools`). Otherwise install `slurp` and `grim` with your system package manager before running the installer.
+- Still creates `settings.toml` with `proxy = ""` (direct connection). No personal proxy address is written.
 
-### Uninstall
+If the niri file cannot be validated or the `binds {` section cannot be found, the installer leaves it unchanged. `--uninstall` removes only the Trio shortcuts and window rule (backed up in `$XDG_STATE_HOME/trio-translate/`), the desktop entry and `~/.local/bin/trio-translate`.
 
-```sh
-.venv/bin/python install.py --uninstall
-```
-
-This removes only `~/.local/bin/trio-translate` and the desktop entry. Settings, project files, `.venv` and `.tools/` remain.
-
-## Windows
-
-### Install
+### Windows
 
 Make sure `py -3 --version` reports Python 3.11 or newer (use `py -3.12` or another installed version if needed). In PowerShell or Command Prompt:
 
@@ -160,29 +118,15 @@ py -3 -m venv .venv
 
 `--dry-run` prints planned changes without modifying files.
 
-`install.py` creates the user-level launcher `%APPDATA%\trio-translate\trio-translate.cmd` and, if missing, `%APPDATA%\trio-translate\settings.toml` with `proxy = ""`. The launcher uses `pythonw` / `pyw` when available to avoid a console window, falling back to `py` / `python`. It prefers the project's `.venv\Scripts\pythonw.exe` when present, so installing the Python requirements into `.venv` ensures the launcher finds them. No administrator rights are needed, and the installer refuses to overwrite an unrelated file at the launcher location.
+`install.py` creates the user-level launcher `%APPDATA%\trio-translate\trio-translate.cmd` and, if missing, `%APPDATA%\trio-translate\settings.toml` with `proxy = ""` (direct connection). The launcher uses `pythonw` / `pyw` when available to avoid a console window, falling back to `py` / `python`, and prefers the project's `.venv\Scripts\pythonw.exe` when present. No administrator rights are needed, and the installer refuses to overwrite an unrelated file at the launcher location.
 
-### Launch
+Launch from the project folder with `.\launch.cmd` (or double-click it), run `%APPDATA%\trio-translate\trio-translate.cmd`, or run `.venv\Scripts\python launch.py` for console output while troubleshooting. `--selection` opens Trio and asks you to paste with **Ctrl+V**; use **Screenshot** or `--screen` for screen capture. `--screen` starts region capture immediately.
 
-- From the project folder, run `.\launch.cmd` (or double-click it).
-- For console output while troubleshooting, run `.venv\Scripts\python launch.py`.
-- Run the installed launcher `%APPDATA%\trio-translate\trio-translate.cmd`.
-- `--selection` does not simulate Ctrl+C on Windows. It opens Trio and asks you to paste with **Ctrl+V**. Use **Screenshot** or `--screen` for screen capture.
-- `--screen` starts region capture immediately.
+Windows needs Tk (included with the python.org installer). For local speech Trio uses Windows PowerShell SAPI with no extra install. Local OCR requires the optional `rapidocr` and `onnxruntime` packages. Online Edge TTS speech requires `edge-tts` and an audio player such as `ffplay.exe` on `PATH` (or set `TRIO_AUDIO_PLAYER`). Temporary audio files are cleaned up.
 
-Windows requires Tk (included with the python.org installer). The Python requirements include `Pillow`, which is used for Windows screen capture; if it is missing, Trio shows a clear message asking you to install Pillow. Local OCR uses `rapidocr` and `onnxruntime` from the requirements. For speech, install FFmpeg and make `ffplay.exe` available on `PATH` or in the project's `.tools\` folder, or set `TRIO_AUDIO_PLAYER`. Temporary audio files are cleaned up.
+Uninstall with `.venv\Scripts\python install.py --uninstall`. This removes `%APPDATA%\trio-translate\trio-translate.cmd`; settings and source files remain.
 
-### Uninstall
-
-```powershell
-.venv\Scripts\python install.py --uninstall
-```
-
-This removes `%APPDATA%\trio-translate\trio-translate.cmd`. Settings and source files remain.
-
-## macOS
-
-### Install
+### macOS
 
 Make sure `python3 --version` reports Python 3.11 or newer. Use Python from python.org (Tk included) or, with Homebrew Python, run `brew install python-tk` first.
 
@@ -194,36 +138,27 @@ python3 -m venv --system-site-packages .venv
 
 `--dry-run` prints planned changes without modifying files.
 
-`install.py` creates the user-level app bundle `~/Applications/Trio Translate.app`. The bundle runs `launch.py` using the project's `.venv/bin/python` when present, otherwise `python3`. No root access is needed. It also creates `~/Library/Application Support/trio-translate/settings.toml` if missing, with `proxy = ""`.
+`install.py` creates the user-level app bundle `~/Applications/Trio Translate.app`. The bundle runs `launch.py` using the project's `.venv/bin/python` when present, otherwise `python3`. No root access is needed. It also creates `~/Library/Application Support/trio-translate/settings.toml` if missing, with `proxy = ""` (direct connection).
 
-`launch.command` in the project folder is a terminal-friendly launcher script; run `./launch.command` from the project folder. `--screen` starts region capture immediately.
+Open `~/Applications/Trio Translate.app` from Finder or Spotlight, or run `./launch.command` (or `./launch`) from the project folder. `--selection` opens Trio and asks you to paste with **Command+V**; use **Screenshot** or `--screen` for screen capture.
 
-### Launch
+macOS speech uses the built-in `say` voice in Auto/Local mode, so no extra speech package is needed. Screen capture uses built-in `screencapture`; grant **Screen Recording** permission in **System Settings > Privacy & Security** (the exact label varies by macOS version, such as **Screen & System Audio Recording**) before using it. Permission errors are reported clearly, and temporary files are removed. Online Edge TTS speech needs `edge-tts`; `afplay` is built in for playback.
 
-- Open `~/Applications/Trio Translate.app` from Finder or Spotlight.
-- From the project folder, run `./launch.command` or `./launch`.
-- `--selection` does not simulate Command+C on macOS. It opens Trio and asks you to paste with **Command+V**. Use **Screenshot** or `--screen` for screen capture.
-
-macOS needs Tk support: included with the python.org installer, or `brew install python-tk` for Homebrew Python. Screen capture uses the built-in `screencapture` tool; grant **Screen Recording** permission in **System Settings > Privacy & Security** (the exact label varies by macOS version, such as **Screen & System Audio Recording**) before using screen capture. Permission errors are reported clearly, and temporary files are removed.
-
-Speech uses the built-in `afplay` player first, with `ffplay` as an optional fallback if installed. You can also set `TRIO_AUDIO_PLAYER` to another player command.
-
-### Uninstall
-
-```sh
-.venv/bin/python install.py --uninstall
-```
-
-This removes `~/Applications/Trio Translate.app`. Settings and source files remain.
+Uninstall with `.venv/bin/python install.py --uninstall`. This removes `~/Applications/Trio Translate.app`; settings and source files remain.
 
 ## First run
 
-1. Start Trio from the quick start or a platform launcher. With the Linux + niri **Super+Shift+T** shortcut, the highlighted text is filled in and translated automatically; otherwise you get an empty editor. There is no account or sign-in step.
+1. Start Trio from the quick start or a platform launcher. On Linux, with the optional niri **Super+Shift+T** shortcut, highlighted text is filled in and translated automatically; otherwise you get an empty editor. There is no account or sign-in step.
 2. Type or paste text, then press **Enter** in the editor or click **Translate**. Use **Shift+Enter** for a new line. The input limit is 4,500 characters.
 3. The language selector starts at **Detect automatically**. If the text uses only characters shared by Japanese and Chinese, choose **Japanese** or **Chinese** manually; for example, Japanese 手紙 means “letter” while Chinese 手纸 means “toilet paper”. Choosing a language while text is already present starts a translation.
-4. Two result panels show translations and readings. For a non-English source, English is always shown first. Japanese results include hiragana and romaji readings; Chinese results include pinyin readings. The input's own reading is shown when available. The header shows which service was used (`Google Translate` or `MyMemory`).
-5. Use **Copy**, **Speak**, or **Use as input** on a result. **Use as input** (or **Alt+1** / **Alt+2**) translates that result back as the new input; for example, start with an English sentence, use the Japanese result as input, and get English and Chinese results.
-6. If you started from the quick start without running `install.py`, no settings file is required: Trio uses a direct connection and the automatic provider choice. See [Settings and proxy](#settings-and-proxy) for the file format and locations.
+4. Choose how translations are performed in the **Options** menu (GTK) or the **Translation / Speech** selectors (Tk):
+   - **Auto (online, then local)** — default. Tries online translation first; if the request fails, tries the local Argos backend. If no local model is installed, the window explains both the online failure and the local next step.
+   - **Online** — uses Google Translate (default) or the provider selected in `settings.toml`. With `provider = "auto"`, Google rate limits (HTTP 403/429) fall back to MyMemory for 30 minutes.
+   - **Local (Argos)** — translates with your installed Argos Translate models and never makes network calls. Missing package or model errors are shown with installation guidance; Trio never downloads models by itself.
+   Your selected backend is saved to `settings.toml` immediately and applies without restarting. The header shows the active service or backend, and a notice appears when Auto falls back to local translation.
+5. Two result panels show translations and readings. For a non-English source, English is always shown first. Japanese results include hiragana and romaji readings; Chinese results include pinyin readings. The input's own reading is shown when available. Reading hints are generated locally and work offline.
+6. Use **Copy**, **Speak**, or **Use as input** on a result. **Use as input** (or **Alt+1** / **Alt+2**) translates that result back as the new input; for example, start with an English sentence, use the Japanese result as input, and get English and Chinese results.
+7. If you started from the quick start without running `install.py`, no settings file is required: Trio uses a direct connection and the automatic backend. See [Settings and proxy](#settings-and-proxy) for the file format and locations.
 
 Machine translations and readings are study aids and can be inaccurate, especially for names, short fragments, ambiguous characters and words with several pronunciations.
 
@@ -231,8 +166,8 @@ Machine translations and readings are study aids and can be inaccurate, especial
 
 | Shortcut | Action |
 | --- | --- |
-| **Super+Shift+T** | (Linux + niri, when installed) Translate the current selection, or open Trio to paste |
-| **Super+Shift+S** | (Linux + niri, when installed) Select a screen region to recognize and translate |
+| **Super+Shift+T** | (Linux + niri, optional, when installed) Translate the current selection, or open Trio to paste |
+| **Super+Shift+S** | (Linux + niri, optional, when installed) Select a screen region to recognize and translate |
 | **F1 / F2 / F3** | Play or stop the input, first result or second result |
 | **Enter** | Translate the text in the editor |
 | **Shift+Enter** | Insert a new line |
@@ -242,46 +177,89 @@ Machine translations and readings are study aids and can be inaccurate, especial
 | **Ctrl+L / Command+L** | Clear the input and return to automatic detection |
 | **Esc** | Cancel screen selection, or close the window |
 
-On Linux + niri, the GTK window opens the language menu with **Alt+L**; in the Tk window use the **Language** dropdown.
+In the GTK window, **Alt+L** opens the language menu; in the Tk window use the **Language** dropdown.
 
 Command-line flags:
 
 | Flag | Effect |
 | --- | --- |
-| `--selection` | On Linux, try to translate the current primary selection. On Windows and macOS it does not copy or paste for you, so use Ctrl+V / Command+V. |
+| `--selection` | On Linux, try to translate the current primary selection. On Windows and macOS it opens Trio and asks you to paste with Ctrl+V / Command+V. |
 | `--screen` | Start a region capture as soon as Trio opens. |
 
-## Capturing text from the screen
+## Translation backends and offline translation
 
-Use the **Screenshot** button (the camera icon in the GTK window), the Linux + niri **Super+Shift+S** shortcut, or the `--screen` flag. Drag a box around a line or short paragraph and release. Trio recognizes the text locally and fills the input, then translates it. Edit the input and press **Enter** to correct recognition errors. Press **Esc** to cancel; on Windows, right-click also cancels. Cancelling closes the window if Trio was started just for capture; on Linux + niri it restores an open Trio window if there was one.
+Trio has a small backend abstraction with online services and one offline adapter:
 
-Screen capture tools by platform:
+- **Online services:** Google Translate (keyless web endpoint) and MyMemory. With `provider = "auto"`, Google is tried first; on HTTP 403/429 Trio falls back to MyMemory for 30 minutes and records only a timestamp in the cache file. `provider = "google"` and `provider = "mymemory"` pin that online service.
+- **Local backend:** [Argos Translate](https://github.com/argosopentech/argos-translate). It is optional and loaded only when needed. Trio checks the installed local language packages and translates only when a matching English/Japanese/Chinese direction exists. The local backend makes no network calls and never downloads models.
 
-- **Linux + niri / wlroots Wayland:** `slurp` and `grim` are tried first when available. Install them with your package manager; the Linux + niri installer can also set them up from verified Arch packages into `.tools/`.
-- **Other Linux sessions:** on X11, GNOME and KDE/Plasma, Trio does not use `slurp`/`grim`; it tries `gnome-screenshot`, `maim`, `xfce4-screenshooter` and `spectacle` in order. If one candidate fails, the next is tried. Cancellation stops the search, and temporary PNG files are cleaned up. Interactive `xdg-desktop-portal` capture is not called automatically, so install one of these tools if your session needs it. If no tool works, the error message lists what was missing or failed.
-- **macOS:** the built-in `screencapture` picker is used. Grant **Screen Recording** permission in **System Settings > Privacy & Security** first; permission errors are reported clearly, and temporary files are removed.
-- **Windows:** `Pillow` (installed by `requirements.txt`) captures the screens and Trio shows a selection overlay that works across monitors and high-resolution displays. **Esc** or right-click cancels. If Pillow is missing, Trio shows a message asking you to install it instead of failing silently.
+### Offline model setup
 
-Text recognition happens on your computer with RapidOCR. The screenshot is not uploaded; only the recognized text is sent to the translation service, and capturing a region leaves your regular clipboard unchanged. If recognition fails, try selecting a tighter region closer to the text.
+1. Install the optional package into the same `.venv`:
+
+   ```sh
+   .venv/bin/python -m pip install argostranslate
+   ```
+
+2. Install at least one matching language package using Argos's own package manager. For example, for English ↔ Japanese and English ↔ Chinese:
+
+   ```sh
+   argospm update
+   argospm install translate-en_ja
+   argospm install translate-ja_en
+   argospm install translate-en_zh
+   argospm install translate-zh_en
+   ```
+
+   On Windows `argospm` is usually at `.venv\Scripts\argospm.exe` after installing `argostranslate`. If your Argos installation does not provide `argospm`, use its package manager to install the same models. Package names and available directions depend on the Argos release. You can also install `.argosmodel` files from Argos's package manager. Trio does **not** run these downloads for you; installing a model is an explicit user action. To translate Japanese ↔ Chinese directly offline, install the matching `ja_zh` / `zh_ja` package if available, or rely on Auto falling back after the online request fails.
+
+3. Select **Local (Argos)** or leave **Auto** selected. In Local mode, if the package or direction is missing, Trio shows which language pair is missing and the next installation step instead of crashing or retrying forever.
+
+### Offline readings and speech
+
+- Japanese kana/romaji (`fugashi`, `ipadic`, `pykakasi`, `jaconv`) and Chinese pinyin (`pypinyin`) readings are generated locally and keep working offline. If those optional reading dictionaries are not installed, translations still work and the reading line is simply omitted.
+- Speech can use local system voices with no internet connection. See [Speech](#speech).
 
 ## Speech
 
 Click **Speak** or press **F1** for the input, **F2** for the first result, or **F3** for the second result. To hear one word, highlight it inside that text first. Press the same button or key again to stop. Starting another voice stops the previous one.
 
-Trio uses Microsoft Edge online voices through `edge-tts`, so speech needs an internet connection. Text is sent for speech only when you press a speaker button or F key. The speech proxy is `TRIO_TTS_PROXY` if set; otherwise it uses the same proxy as translation. The most recent audio clip for each row is kept in memory for quick replay; editing, starting a new translation, or closing Trio clears the clips.
+Choose speech behavior in **Options** (GTK) or the **Speech** dropdown (Tk):
 
-Audio playback:
+- **Auto (system voice, then online)** — default. Uses a discovered local system voice if available; otherwise uses online Edge TTS.
+- **Local system voice** — uses macOS `say`, Windows PowerShell SAPI, or Linux `espeak-ng`/`espeak`. No network call is made. On Linux install `espeak-ng` (recommended) or `espeak`; on macOS and Windows the built-in commands are discovered automatically.
+- **Online (Edge TTS)** — uses Microsoft Edge online voices through the optional `edge-tts` package. Text is sent for speech only when you press a speaker button or F key.
+- **Off** — disables speech; pressing a speaker button shows a short notice and translation continues normally.
 
-- **Linux:** `ffplay` from FFmpeg. Install FFmpeg and make `ffplay` available; FFmpeg is not installed by `pip`.
-- **macOS:** the built-in `afplay` player is preferred, with `ffplay` as an optional fallback if installed. Temporary MP3 files are cleaned up.
-- **Windows:** `ffplay.exe` from `PATH` or the project's `.tools\` folder; temporary files are cleaned up.
-- **Any platform:** set `TRIO_AUDIO_PLAYER` to override the player command, for example `TRIO_AUDIO_PLAYER="ffplay -nodisp -autoexit -f mp3 pipe:0"`. Quote paths that contain spaces.
+Speech failures never stop translation or reading hints. A missing local command, missing `edge-tts`, network error or missing audio player produces a clear message with a suggestion (install `espeak-ng`, install `edge-tts`, choose another mode, install FFmpeg or set `TRIO_AUDIO_PLAYER`).
 
-If no player starts or the player is missing, Trio shows a hint about installing FFmpeg or setting `TRIO_AUDIO_PLAYER`.
+Online speech proxy: `TRIO_TTS_PROXY` if set; otherwise it uses the same proxy resolution as translation. Local speech ignores proxies because it runs entirely on your computer.
+
+Audio playback for online Edge TTS:
+
+- **Linux:** `ffplay` from FFmpeg, or `TRIO_AUDIO_PLAYER`.
+- **macOS:** built-in `afplay` is preferred, with `ffplay` as an optional fallback. Temporary MP3 files are cleaned up.
+- **Windows:** `ffplay.exe` from `PATH` or the user tools directory, or `TRIO_AUDIO_PLAYER`. Temporary files are cleaned up.
+- **Any platform:** set `TRIO_AUDIO_PLAYER` to override the player command, for example `TRIO_AUDIO_PLAYER="ffplay -nodisp -autoexit -f mp3 pipe:0"`. Quote paths that contain spaces. For local `espeak`/`espeak-ng`, `TRIO_ESPEAK_VOICE` can override the voice name.
+
+The most recent online audio clip for each row is kept in memory for quick replay; editing, starting a new translation, or closing Trio clears the clips.
+
+## Capturing text from the screen
+
+Use the **Screenshot** button (the camera icon in the GTK window), the optional Linux + niri **Super+Shift+S** shortcut, or the `--screen` flag. Drag a box around a line or short paragraph and release. Trio recognizes the text locally with RapidOCR and fills the input, then translates it. Edit the input and press **Enter** to correct recognition errors. Press **Esc** to cancel; on Windows, right-click also cancels.
+
+Screen capture tools by platform:
+
+- **Linux Wayland / niri:** `slurp` and `grim` are tried first when available. Install them with your package manager. On other Wayland sessions not identified as GNOME/KDE they are also tried first.
+- **Other Linux sessions (X11, GNOME, KDE/Plasma):** Trio tries `gnome-screenshot`, `maim`, `xfce4-screenshooter` and `spectacle` in order. If one candidate fails, the next is tried. Cancellation stops the search, and temporary PNG files are cleaned up. Interactive `xdg-desktop-portal` capture is not called automatically.
+- **macOS:** built-in `screencapture` picker is used. Grant **Screen Recording** permission in **System Settings > Privacy & Security** first; permission errors are reported clearly, and temporary files are removed.
+- **Windows:** Pillow captures the screens and Trio shows a selection overlay that works across monitors and high-resolution displays. **Esc** or right-click cancels. If Pillow is missing, Trio shows a message asking you to install it.
+
+Text recognition happens on your computer with RapidOCR. The screenshot is not uploaded; only the recognized text is sent to the selected translation backend. Capturing a region leaves your regular clipboard unchanged. If OCR packages are missing, Trio shows an install hint (`pip install rapidocr onnxruntime`) and the rest of the application remains usable. If recognition fails, try selecting a tighter region closer to the text.
 
 ## Settings and proxy
 
-Trio reads settings each time it translates, so edits take effect on the next translation. If the file is missing, the defaults are `proxy = ""` and `provider = "auto"`.
+Trio reads settings each time it translates or speaks, so edits and options selected in the window take effect immediately. If the file is missing, the defaults are `proxy = ""`, `provider = "auto"`, `backend = "auto"` and `speech = "auto"`.
 
 | Platform | Settings file | Limit cache / cooldown |
 | --- | --- | --- |
@@ -289,52 +267,60 @@ Trio reads settings each time it translates, so edits take effect on the next tr
 | Windows | `%APPDATA%\trio-translate\settings.toml` | `%LOCALAPPDATA%\trio-translate\google-limited` |
 | macOS | `~/Library/Application Support/trio-translate/settings.toml` | `~/Library/Caches/trio-translate/google-limited` |
 
-Other user-level data and state directories follow the same platform rules: Linux uses `$XDG_DATA_HOME` / `$XDG_STATE_HOME` (defaults `~/.local/share` and `~/.local/state`), Windows uses `%APPDATA%` / `%LOCALAPPDATA%`, and macOS uses `~/Library/Application Support` / `~/Library/Caches`. Existing Linux + niri paths are unchanged.
+Other user-level data and state directories follow the same platform rules: Linux uses `$XDG_DATA_HOME` / `$XDG_STATE_HOME` (defaults `~/.local/share` and `~/.local/state`), Windows uses `%APPDATA%` / `%LOCALAPPDATA%`, and macOS uses `~/Library/Application Support` / `~/Library/Caches`. Optional unpacked tools live under `$XDG_DATA_HOME/trio-translate/tools` on Linux (or the equivalent data directory on Windows/macOS), not inside the project folder.
 
 Example `settings.toml`:
 
 ```toml
-# Fallback when the desktop has no HTTPS_PROXY. Use "" for direct access.
+# Leave proxy empty for a direct connection. HTTPS_PROXY/HTTP_PROXY override it.
 proxy = ""
-# "auto" allows MyMemory when Google is rate limited. Or use "google" or "mymemory".
+# Online service: "auto" (Google, then MyMemory on rate limits), "google" or "mymemory".
 provider = "auto"
+# Translation backend: "auto" (online, then local), "online" or "local".
+backend = "auto"
+# Speech backend: "auto" (system voice, then online), "local", "online" or "off".
+speech = "auto"
 ```
 
-- **`provider`:** `"auto"` (default) uses Google Translate first. If Google responds with HTTP 403 or 429, Trio falls back to MyMemory and remembers that fallback for 30 minutes by writing a timestamp to the cache file (no text is stored). `"google"` pins Google Translate and does not fall back; `"mymemory"` pins MyMemory. The service in use is shown in the window header.
-- **Service limits:** the default Google Translate web endpoint is keyless, can change, and can limit requests. The editor accepts up to 4,500 characters. MyMemory accepts one short paragraph of up to 500 UTF-8 bytes and has an anonymous daily quota; keep fallback input short. If the quota is reached or the phrase is too long, Trio shows an error.
-- **`proxy`:** used as a fallback when no proxy environment variable is set. `HTTPS_PROXY` / `HTTP_PROXY` (or the lowercase forms) take priority over the settings value. A new Linux + niri install writes `proxy = "http://127.0.0.1:10808"` as the existing local fallback; new installs on other Linux desktops, Windows and macOS write `proxy = ""` (direct). If your proxy is at a different address, edit the value; clear it for a direct connection.
-- **Existing files:** `install.py` never overwrites an existing `settings.toml`. If the file is malformed or `provider` has an invalid value, Trio reports `Check trio-translate/settings.toml for invalid settings.`
-- **Speech:** speech uses the same proxy unless `TRIO_TTS_PROXY` is set to a different value (or to an empty value for a direct connection).
+- **`proxy`:** optional user-configured HTTP(S) proxy, for example `http://proxy.example:8080`. Leave empty for a direct connection. `HTTPS_PROXY` / `HTTP_PROXY` (or the lowercase forms) take priority over the settings value. New installs on every platform write `proxy = ""`; no localhost proxy is assumed.
+- **`provider`:** online service selection. `"auto"` (default) uses Google Translate first and falls back to MyMemory for 30 minutes on HTTP 403/429. `"google"` pins Google; `"mymemory"` pins MyMemory.
+- **`backend`:** translation backend selection: `"auto"` (online, then local Argos on failure), `"online"` (online only) or `"local"` (Argos offline only). Legacy files with `provider = "google"` or `"mymemory"` are still accepted and map to the online backend with that provider; `provider = "online"` and `provider = "local"` are accepted as aliases for the backend selector for convenience. Changing the backend in the window updates this key.
+- **`speech`:** speech selection: `"auto"` (system voice, then online Edge TTS), `"local"` (system voice only), `"online"` (Edge TTS only) or `"off"`. `speech_backend` is accepted as an alias.
+- **Existing files:** `install.py` never overwrites an existing `settings.toml`. If the file is malformed or a value is invalid, Trio reports `Check trio-translate/settings.toml for invalid settings.` and keeps running with defaults for speech/UI where possible.
+- **Service limits:** the default Google Translate web endpoint is keyless, can change, and can limit requests. The editor accepts up to 4,500 characters. MyMemory accepts one short paragraph of up to 500 UTF-8 bytes and has an anonymous daily quota. Argos models have their own local quality and speed limits.
+- **Speech proxy:** online speech uses `TRIO_TTS_PROXY` if set, otherwise the same proxy resolution as translation. Local speech and Argos local translation ignore proxy settings.
 
 ## Privacy
 
-- Your input text is sent to the translation service shown in the header: Google Translate by default, or MyMemory when selected or used as the automatic fallback. Both are external services.
-- On Linux + niri, **Super+Shift+T** sends the selected text to the translation service immediately; **Super+Shift+S** sends recognized text after you finish the capture. Avoid using these shortcuts with private or sensitive text.
-- Screen images are processed locally on your computer. Only the recognized text is sent for translation, temporary image files are cleaned up, and capturing a region does not change your regular clipboard.
-- Speech sends text to Microsoft Edge online voices only when you press a speaker button or F1/F2/F3. The audio clip is kept in memory only until you edit, translate again, or close Trio.
-- Trio does not save a translation history or require an account or API key. It stores only your settings file and the `google-limited` timestamp file used for the 30-minute fallback.
-- On Linux + niri, the GTK window can remain running hidden after you copy a result so that Wayland can serve the copied text to another application. It does not translate or send text while hidden and exits when another application takes over the clipboard.
+- **Online translation:** your input text is sent to the online translation service shown in the header: Google Translate by default, or MyMemory when selected or used as the automatic online fallback. Both are external services. Do not use online mode for text you do not want to send to them.
+- **Local translation:** with Argos Translate selected (or as an Auto fallback), text stays on your computer and no translation network request is made. Model installation itself is an explicit action you run with Argos tools.
+- **Screen capture:** images are processed locally on your computer with RapidOCR. Only the recognized text is sent to the selected translation backend. Temporary image files are cleaned up, and capturing a region does not change your regular clipboard.
+- **Speech:** local speech sends nothing over the network. Online Edge TTS sends text to Microsoft Edge voices only when you press a speaker button or F1/F2/F3. The audio clip is kept in memory only until you edit, translate again, or close Trio.
+- **Linux shortcuts (optional niri integration):** **Super+Shift+T** translates selected text immediately; **Super+Shift+S** translates recognized text after capture. Avoid using these shortcuts with private or sensitive text while online mode is selected.
+- **Storage:** Trio does not save a translation history or require an account or API key. It stores your settings file, the `google-limited` timestamp file used for the 30-minute online fallback, and any optional tools you choose to unpack under the user data directory.
+- **Clipboard on Linux Wayland:** the GTK window can remain running hidden after you copy a result so that Wayland can serve the copied text to another application. It does not translate or send text while hidden and exits when another application takes over the clipboard.
 
 ## Troubleshooting
 
 - **“Trio Translate requires Python 3.11 or newer”** — Install Python 3.11+ and recreate `.venv` with that interpreter, then install `requirements.txt` again.
-- **“Trio could not load a GUI toolkit” or “Tk is unavailable”** — On Linux install GTK 4 / PyGObject (`python3-gi`, `gir1.2-gtk-4.0` on Debian/Ubuntu) or Tk (`python3-tk`). On Windows reinstall Python with Tcl/Tk support. On macOS use the python.org installer or `brew install python-tk`. If Trio prints that GTK is unavailable and uses the Tk window, that is expected fallback behavior.
+- **“Trio could not load a GUI toolkit” or “Tk is unavailable”** — On Linux install Tk (`python3-tk`) or optional GTK 4 / PyGObject (`python3-gi`, `gir1.2-gtk-4.0`). On Windows reinstall Python with Tcl/Tk support. On macOS use the python.org installer or `brew install python-tk`. If Trio says GTK is unavailable and uses the Tk window, that is expected fallback behavior.
 - **Missing Python module or `ModuleNotFoundError`** — Install the requirements with the same Python that starts Trio. The installed Windows launcher and Unix launchers prefer the project's `.venv`; keeping `.venv` in this folder avoids mixing interpreters. If you upgraded Python, recreate `.venv` and reinstall the requirements.
 - **A launcher stops working after moving the project** — Keep the project folder in place. If you move it, remove the old launcher and run `install.py` again from the new location.
-- **`--selection` does not paste on Windows or macOS** — That is intentional; Trio does not press Ctrl+C for you because it would replace your clipboard. Copy the text yourself, open Trio, and press Ctrl+V / Command+V. On Linux, copy and paste if the application does not share its primary selection.
-- **Screen capture finds no tool** — Install `slurp` and `grim` on niri/other Wayland sessions, or one of `gnome-screenshot`, `maim`, `xfce4-screenshooter`, `spectacle` on other Linux desktops. On macOS grant Screen Recording permission. On Windows make sure the requirements (including Pillow) are installed. The error message lists the tools that were missing or failed.
-- **Recognition fails or says no text was found** — Drag a tighter box closer to the text and try again. Make sure `rapidocr` and `onnxruntime` are installed from `requirements.txt`.
-- **Speech cannot be loaded** — Speech needs an internet connection to Microsoft Edge voices; check your connection and proxy (`TRIO_TTS_PROXY` or `settings.toml`), and make sure `edge-tts` is installed from the requirements.
-- **Speech cannot start or finds no audio player** — Install FFmpeg and put `ffplay` on `PATH` (Linux/Windows) or set `TRIO_AUDIO_PLAYER`. On macOS `afplay` is built in. Check your audio output and volume.
-- **“Couldn't reach …” or proxy errors** — Check your internet connection and proxy. The Linux + niri default `http://127.0.0.1:10808` only works if a proxy is running there; change or clear `proxy` in `settings.toml`, or set `HTTP_PROXY` / `HTTPS_PROXY` as needed.
-- **Google requests are limited, or MyMemory rejects the text** — With `provider = "auto"`, a Google 403/429 response falls back to MyMemory for 30 minutes; pinned providers do not fall back. MyMemory accepts only a short paragraph up to 500 UTF-8 bytes and has a daily quota.
-- **Invalid settings error** — Check that `settings.toml` is valid TOML and that `provider` is `"auto"`, `"google"` or `"mymemory"`.
+- **“Trio could not load a GUI toolkit” / screenshots need OCR** — Install the optional OCR packages into the same `.venv`: `python -m pip install rapidocr onnxruntime`. The screenshot button then works without changing anything else.
+- **Local translation says Argos is not installed or no model matches** — Install `argostranslate` into the same `.venv` (`pip install argostranslate`) and install the needed language package with Argos's `argospm` (for example `argospm install translate-en_ja`). Trio does not download models automatically. Choose Online or Auto if you do not need offline translation.
+- **Auto translation fails with both online and local errors** — Check your internet connection and proxy settings for the online error, and check the Argos installation/model hint for the local error. Selecting Online or Local explicitly can help isolate which backend is unavailable.
+- **“Couldn't reach …” or proxy errors** — Check your internet connection and any configured proxy. New installs use a direct connection; only set `proxy` in `settings.toml` or `HTTP_PROXY`/`HTTPS_PROXY` if you actually use a proxy.
+- **Google requests are limited, or MyMemory rejects the text** — With `provider = "auto"`, a Google 403/429 response falls back to MyMemory for 30 minutes; pinned providers do not fall back. MyMemory accepts only a short paragraph up to 500 UTF-8 bytes and has a daily quota. Auto with Argos can fall back to local translation when online providers fail.
+- **Speech does nothing or says a speech backend is unavailable** — Check the **Speech** selector. For local speech on Linux install `espeak-ng` or `espeak`; on macOS `say` is built in; on Windows PowerShell SAPI is used. For online speech install `edge-tts`, check your connection/proxy, and install an audio player (`ffplay` or `TRIO_AUDIO_PLAYER`; macOS uses `afplay`). Translation works even if speech fails.
+- **Local speech says a voice command is missing on Linux** — Install `espeak-ng` with your package manager (for example `sudo apt install espeak-ng`), then retry without restarting; or select Online/Off in options.
+- **Invalid settings error** — Check that `settings.toml` is valid TOML and that `backend` is `"auto"`, `"online"` or `"local"`, `provider` is `"auto"`, `"google"` or `"mymemory"`, and `speech` is `"auto"`, `"local"`, `"online"` or `"off"`. Legacy `provider = "google"` / `"mymemory"` files remain valid.
 - **Linux + niri installer cannot patch the configuration** — It requires a recognizable `binds {` section and a working `niri validate` command. If either fails, it leaves `config.kdl` unchanged. Run with `--dry-run` first, and restore a backup from `$XDG_STATE_HOME/trio-translate/` if needed.
 - **“Unrelated launcher at …”** — A file at the launcher path was not created by Trio, so the installer left it unchanged. Inspect it and remove it manually only if you are sure it is not needed.
 - **Linux + niri installer cannot fetch `slurp`/`grim`** — Install `slurp` and `grim` with your system package manager first. The automatic fallback requires Arch's `pacman`, `curl` and `bsdtar`.
-- **Trio window still running after closing on Linux + niri** — If Trio owns the clipboard, it may stay hidden so another Wayland application can paste the copied text. It exits when another application takes over the clipboard.
+- **Trio window still running after closing on Linux Wayland** — If Trio owns the clipboard, it may stay hidden so another Wayland application can paste the copied text. It exits when another application takes over the clipboard.
+- **macOS screen capture permission** — Grant **Screen Recording** in **System Settings > Privacy & Security**, then retry. Temporary files are removed automatically.
 
-## Tests
+## Tests and validation
 
 Run the offline unit tests from the project folder.
 
@@ -350,7 +336,7 @@ Windows:
 .venv\Scripts\python -m unittest discover -s tests
 ```
 
-The regular tests use synthetic images, simulated capture tools, mocked audio and network calls, and temporary directories. They do not need GTK/PyGObject, real fonts, a display server, network access, or real audio. Reading tests are skipped if the optional reading packages are not installed.
+The regular tests use synthetic images, simulated capture tools, mocked audio and network calls, and temporary directories. They do not need GTK/PyGObject, real fonts, a display server, network access, Argos models or real audio. Reading tests are skipped if optional reading packages are not installed.
 
 Real local OCR model tests are opt-in and need Pillow, RapidOCR, and a CJK-capable font:
 
@@ -371,6 +357,4 @@ A basic syntax check is also available:
 .venv/bin/python -m compileall -q .
 ```
 
-On Windows use `.venv\Scripts\python -m compileall -q .`
-
-The test suite simulates platform-specific paths, launchers, capture tools, audio and network behavior. It does not validate real Windows or macOS behavior on actual hardware.
+The test suite simulates platform-specific paths, launchers, capture tools, audio, speech discovery and network behavior. It does not validate real Windows or macOS hardware, real screen recording permissions or live online services.

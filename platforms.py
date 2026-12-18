@@ -68,6 +68,15 @@ def cooldown_path():
     return user_dir("cache") / "google-limited"
 
 
+def tools_dir():
+    """Per-user directory for optional local media/capture tools.
+
+    Keeping these files out of the project checkout keeps the source tree
+    clean and works when Trio is launched from a read-only installation.
+    """
+    return user_dir("data") / "tools"
+
+
 def python_supported(version=None):
     """True when the running interpreter is Python 3.11 or newer."""
     version = version or sys.version_info

@@ -92,7 +92,8 @@ class LinuxInstallTests(InstallTestCase):
         self.assertIn("Super+Shift+T", output)
         self.assertIn("Super+Shift+S", output)
         self.assertIn("dry-run", output)
-        self.assertIn("127.0.0.1:10808", output)
+        self.assertIn("direct proxy default", output)
+        self.assertNotIn("127.0.0.1", output)
 
     def test_niri_dry_run_uninstall_makes_no_changes(self):
         original = self.make_niri_config()
@@ -112,7 +113,7 @@ class LinuxInstallTests(InstallTestCase):
         output = self.run_install(False, dry_run=True)
         self.assertIn("Would link", output)
         self.assertIn("direct proxy default", output)
-        self.assertNotIn("127.0.0.1:10808", output)
+        self.assertNotIn("127.0.0.1", output)
         self.assertFalse(self.command.exists())
         self.assertFalse(self.desktop.exists())
         self.assertFalse(self.settings.exists())
@@ -125,7 +126,7 @@ class LinuxInstallTests(InstallTestCase):
         self.assertEqual(self.desktop.read_text(encoding="utf-8"), install.ENTRY)
         settings = self.settings.read_text(encoding="utf-8")
         self.assertIn('proxy = ""', settings)
-        self.assertNotIn("127.0.0.1:10808", settings)
+        self.assertNotIn("127.0.0.1", settings)
         self.assertFalse(self.niri.exists())
 
         output = self.run_install(True)
@@ -140,7 +141,7 @@ class WindowsInstallTests(InstallTestCase):
         output = self.run_windows_install(False, dry_run=True)
         self.assertIn("Would create", output)
         self.assertIn("direct proxy default", output)
-        self.assertNotIn("127.0.0.1:10808", output)
+        self.assertNotIn("127.0.0.1", output)
         self.assertFalse(self.windows_command.exists())
         self.assertFalse(self.settings.exists())
 
@@ -154,7 +155,7 @@ class WindowsInstallTests(InstallTestCase):
         self.assertIn("pyw", text)
         settings = self.settings.read_text(encoding="utf-8")
         self.assertIn('proxy = ""', settings)
-        self.assertNotIn("127.0.0.1:10808", settings)
+        self.assertNotIn("127.0.0.1", settings)
 
         self.run_windows_install(True)
         self.assertFalse(self.windows_command.exists())
@@ -172,7 +173,7 @@ class MacInstallTests(InstallTestCase):
         output = self.run_mac_install(False, dry_run=True)
         self.assertIn("Would create", output)
         self.assertIn("direct proxy default", output)
-        self.assertNotIn("127.0.0.1:10808", output)
+        self.assertNotIn("127.0.0.1", output)
         self.assertFalse(self.mac_app.exists())
         self.assertFalse(self.settings.exists())
 
@@ -190,7 +191,7 @@ class MacInstallTests(InstallTestCase):
         self.assertIn("python3", script)
         settings = self.settings.read_text(encoding="utf-8")
         self.assertIn('proxy = ""', settings)
-        self.assertNotIn("127.0.0.1:10808", settings)
+        self.assertNotIn("127.0.0.1", settings)
 
         self.run_mac_install(True)
         self.assertFalse(self.mac_app.exists())
@@ -205,10 +206,11 @@ class MacInstallTests(InstallTestCase):
 
 
 class SettingsTemplateTests(TestCase):
-    def test_old_niri_proxy_default_preserved_and_new_platforms_direct(self):
-        self.assertIn('proxy = "http://127.0.0.1:10808"',
-                      install.default_settings(install._settings_proxy_default(True)))
-        self.assertIn('proxy = ""',
-                      install.default_settings(install._settings_proxy_default(False)))
-        self.assertEqual(install._settings_proxy_default(True), "http://127.0.0.1:10808")
-        self.assertEqual(install._settings_proxy_default(False), "")
+    def test_default_settings_are_direct_and_include_new_options(self):
+        text = install.default_settings()
+        self.assertIn('proxy = ""', text)
+        self.assertNotIn("127.0.0.1", text)
+        self.assertIn('provider = "auto"', text)
+        self.assertIn('backend = "auto"', text)
+        self.assertIn('speech = "auto"', text)
+        self.assertIn('proxy = ""', install.default_settings(""))

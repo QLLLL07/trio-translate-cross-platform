@@ -11,7 +11,9 @@ import shutil
 import subprocess
 import tempfile
 
-from platforms import (is_linux, is_macos, is_windows, settings_path, user_dir)
+from platforms import (is_linux, is_macos, is_windows, settings_path, tools_dir,
+                       user_dir)
+from translator import Settings, format_settings
 
 ROOT = Path(__file__).resolve().parent
 HOME = Path.home()
@@ -55,17 +57,13 @@ Categories=Education;Languages;
 Keywords=translate;Japanese;Chinese;English;翻译;翻訳;
 StartupNotify=true
 '''
-SETTINGS_TEXT = '''# Fallback when the desktop has no HTTPS_PROXY. Use "" for direct access.
-proxy = "{proxy}"
-# "auto" allows MyMemory when Google is rate limited. Or use "google" or "mymemory".
-provider = "auto"
-'''
+SETTINGS_TEXT = format_settings(Settings())
 WINDOWS_MARKER = "rem trio-translate launcher"
 MAC_ID = "local.trio.Translate"
 
 
-def default_settings(proxy):
-    return SETTINGS_TEXT.format(proxy=proxy)
+def default_settings(proxy=""):
+    return format_settings(Settings(proxy=proxy))
 
 
 def patch_niri(original, remove):
@@ -80,11 +78,17 @@ def patch_niri(original, remove):
 
 def ensure_capture_tools():
     """Use system packages when available or unpack verified Arch binaries locally."""
-    directory = ROOT / ".tools"
+    directory = tools_dir()
     for name in ("slurp", "grim"):
         target = directory / name
         if shutil.which(name) or os.access(target, os.X_OK):
             continue
+        if not (shutil.which("pacman") and shutil.which("curl") and
+                shutil.which("bsdtar")):
+            raise SystemExit(
+                "Install slurp and grim with your system package manager first. "
+                "The automatic fallback helper needs Arch's pacman, curl and bsdtar."
+            )
         package = subprocess.check_output(
             ["pacman", "-Sp", "--print-format", "%n %h %l", name],
             text=True, encoding="utf-8")
@@ -100,7 +104,7 @@ def ensure_capture_tools():
             raise SystemExit(f"Couldn't verify the Arch package for {name}.")
         contents = subprocess.check_output(["bsdtar", "-xOf", "-", f"usr/bin/{name}"],
                                            input=data.stdout)
-        directory.mkdir(exist_ok=True)
+        directory.mkdir(parents=True, exist_ok=True)
         target.write_bytes(contents)
         target.chmod(0o755)
 
@@ -117,19 +121,13 @@ def _write_text(path, text, newline=None):
         path.write_text(text, encoding="utf-8", newline=newline)
 
 
-def _settings_proxy_default(is_niri):
-    # Old Linux+niri installs keep their local proxy default; new platforms
-    # should not pretend a proxy is running on 127.0.0.1:10808.
-    return "http://127.0.0.1:10808" if is_niri else ""
-
-
-def _write_default_settings(proxy, dry_run=False):
+def _write_default_settings(dry_run=False):
     if SETTINGS.exists():
         return
     if dry_run:
         print(f"[dry-run] Would create {SETTINGS}")
         return
-    _write_text(SETTINGS, default_settings(proxy))
+    _write_text(SETTINGS, default_settings())
 
 
 def _check_unrelated_launcher(command, expected_symlink=None):
@@ -158,8 +156,7 @@ def _install_linux(niri, remove, dry_run):
                 if not COMMAND.is_symlink():
                     print(f"[dry-run] Would link {COMMAND} -> {ROOT / 'launch'}")
                 if not SETTINGS.exists():
-                    print(f"[dry-run] Would create {SETTINGS} with proxy default "
-                          f"{_settings_proxy_default(True)}")
+                    print(f"[dry-run] Would create {SETTINGS} with direct proxy default")
                 print("[dry-run] Would validate and patch niri config with "
                       "Super+Shift+T and Super+Shift+S")
             if original != modified:
@@ -180,7 +177,7 @@ def _install_linux(niri, remove, dry_run):
                 if not COMMAND.is_symlink():
                     COMMAND.symlink_to(ROOT / "launch")
                 _write_text(DESKTOP, ENTRY)
-                _write_default_settings(_settings_proxy_default(True))
+                _write_default_settings()
             if original != modified:
                 backup_dir = STATE
                 if not dry_run:
@@ -218,7 +215,7 @@ def _install_linux(niri, remove, dry_run):
     if not COMMAND.is_symlink():
         COMMAND.symlink_to(ROOT / "launch")
     _write_text(DESKTOP, ENTRY)
-    _write_default_settings(_settings_proxy_default(False))
+    _write_default_settings()
     print("Installed Trio Translate launcher for this user. Add --selection and "
           "--screen shortcuts in your desktop settings if desired.")
 
@@ -270,7 +267,7 @@ def _install_windows(remove, dry_run):
             print(f"[dry-run] Would create {SETTINGS} with direct proxy default")
         return
     _write_text(command, _windows_command_text(), newline="\r\n")
-    _write_default_settings(_settings_proxy_default(False))
+    _write_default_settings()
     print("Installed Trio Translate launcher at", command)
 
 
@@ -335,7 +332,7 @@ def _install_macos(remove, dry_run):
     _write_text(contents / "Info.plist", _mac_plist_text())
     _write_text(executable, _mac_script_text())
     executable.chmod(0o755)
-    _write_default_settings(_settings_proxy_default(False))
+    _write_default_settings()
     print("Installed Trio Translate app at", MAC_APP)
 
 

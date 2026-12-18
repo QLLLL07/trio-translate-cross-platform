@@ -1,6 +1,8 @@
 """Cancellable, on-demand pronunciation for GTK and Tk front ends."""
 
 import asyncio
+import base64
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import shlex
@@ -16,6 +18,8 @@ except ImportError:  # PyGObject is optional for the Windows/macOS front end.
     Gio = None
     GLib = None
 
+from platforms import tools_dir
+
 VOICES = {
     "en": "en-US-JennyNeural",
     "ja": "ja-JP-NanamiNeural",
@@ -23,7 +27,23 @@ VOICES = {
 }
 PLAYER = ["ffplay", "-nodisp", "-autoexit", "-loglevel", "error", "-f", "mp3", "pipe:0"]
 PLAYER_TIMEOUT = 360
-TOOLS = Path(__file__).resolve().parent / ".tools"
+TOOLS = tools_dir()
+LOCAL_SPEECH = object()
+SPEECH_MODES = ("auto", "local", "online", "off")
+
+
+@dataclass(frozen=True)
+class LocalVoice:
+    id: str
+    label: str
+    command: tuple
+
+
+@dataclass(frozen=True)
+class SpeechPlan:
+    kind: str
+    voice: LocalVoice = None
+    message: str = ""
 
 
 async def synthesize(text, language, proxy):
@@ -46,6 +66,105 @@ def tts_proxy():
         # Translation settings are validated separately; do not crash a voice
         # request because of a malformed optional settings file.
         return ""
+
+
+def speech_mode(config=None):
+    """Return the selected speech mode without crashing on bad settings."""
+    if config is not None and config.speech in SPEECH_MODES:
+        return config.speech
+    try:
+        from translator import settings
+        mode = settings().speech
+    except Exception:
+        return "auto"
+    return mode if mode in SPEECH_MODES else "auto"
+
+
+def discover_local_voice(platform=None, which=None):
+    """Find a native/system speech command, preferring offline tools."""
+    platform = platform or sys.platform
+    which = which or shutil.which
+    if platform == "darwin":
+        found = which("say")
+        if not found and Path("/usr/bin/say").is_file():
+            found = "/usr/bin/say"
+        if found:
+            return LocalVoice("say", "macOS say", (str(found),))
+    elif platform == "win32":
+        found = which("powershell") or which("powershell.exe")
+        if not found:
+            system_root = os.getenv("SystemRoot", r"C:\Windows")
+            candidate = Path(system_root) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+            if candidate.is_file():
+                found = str(candidate)
+        if found:
+            return LocalVoice("sapi", "Windows Speech (SAPI)", (str(found),))
+    else:
+        found = which("espeak-ng") or which("espeak")
+        if found:
+            name = Path(str(found)).name.lower()
+            if "espeak-ng" in name:
+                return LocalVoice("espeak-ng", "espeak-ng", (str(found),))
+            return LocalVoice("espeak", "espeak", (str(found),))
+    return None
+
+
+def local_speech_hint(platform=None):
+    platform = platform or sys.platform
+    if platform == "darwin":
+        return ("macOS say is not available. Check /usr/bin/say, or choose "
+                "Online speech or Off in options.")
+    if platform == "win32":
+        return ("Windows PowerShell speech (SAPI) is not available. Check that "
+                "powershell.exe is installed, or choose Online speech or Off.")
+    return ("No local speech command found. Install espeak-ng or espeak "
+            "(for example `sudo apt install espeak-ng`), or choose Online speech or Off.")
+
+
+def _espeak_voice(voice, language):
+    override = os.getenv("TRIO_ESPEAK_VOICE")
+    if override:
+        return override
+    if voice.id == "espeak-ng":
+        return {"en": "en", "ja": "ja", "zh-CN": "cmn"}.get(language, "en")
+    return {"en": "en", "ja": "ja", "zh-CN": "zh"}.get(language, "en")
+
+
+def local_speech_command(voice, text, language):
+    """Return (command, stdin_bytes_or_None) for a native speech command."""
+    if voice.id == "say":
+        return [*voice.command, "--", text], None
+    if voice.id == "sapi":
+        encoded = base64.b64encode(text.encode("utf-8")).decode("ascii")
+        script = (
+            "$ErrorActionPreference='Stop'; "
+            "Add-Type -AssemblyName System.Speech; "
+            f"$text=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}')); "
+            "$s=New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Speak($text)"
+        )
+        return [*voice.command, "-NoProfile", "-NonInteractive", "-Command", script], None
+    return [*voice.command, "-v", _espeak_voice(voice, language), "--stdin"], text.encode("utf-8")
+
+
+def speech_plan(mode=None, platform=None, voice=None, config=None):
+    """Choose a local or online speech path for the selected mode."""
+    if mode is None:
+        mode = speech_mode(config)
+    if mode not in SPEECH_MODES:
+        mode = "auto"
+    if mode == "off":
+        return SpeechPlan("off", message="Speech is off. Choose a speech backend in options.")
+    if voice is None and mode in ("auto", "local"):
+        voice = discover_local_voice(platform)
+    if mode == "local":
+        if voice is not None:
+            return SpeechPlan("local", voice=voice)
+        return SpeechPlan("error", message=local_speech_hint(platform))
+    if mode == "online":
+        return SpeechPlan("online")
+    if voice is not None:
+        return SpeechPlan("local", voice=voice)
+    return SpeechPlan("online")
 
 
 class Speaker:
@@ -74,8 +193,26 @@ class Speaker:
         self.stop()
         if same or not text.strip():
             return
+        try:
+            plan = speech_plan()
+        except Exception:
+            self.changed(None, "idle", "Couldn’t choose a speech backend.")
+            return
+        if plan.kind in ("off", "error"):
+            self.changed(None, "idle", plan.message)
+            return
         self.active = row
         key = (language, text)
+        if plan.kind == "local":
+            self.changed(row, "playing", None)
+            try:
+                command, data = local_speech_command(plan.voice, text, language)
+            except Exception:
+                self.stop("Couldn’t start local speech. " + local_speech_hint())
+                return
+            self.run(command, GLib.Bytes.new(data) if data is not None else None,
+                     LOCAL_SPEECH)
+            return
         cached = self.cache.get(row)
         if cached and cached[0] == key:
             self.play(cached[1])
@@ -94,8 +231,10 @@ class Speaker:
             return
         flags = Gio.SubprocessFlags
         try:
-            self.process = Gio.Subprocess.new(command, flags.STDIN_PIPE | flags.STDOUT_PIPE |
-                                              flags.STDERR_SILENCE)
+            subprocess_flags = flags.STDOUT_PIPE | flags.STDERR_SILENCE
+            if data is not None:
+                subprocess_flags |= flags.STDIN_PIPE
+            self.process = Gio.Subprocess.new(command, subprocess_flags)
             self.process.communicate_async(data, None, self.finished, key)
         except GLib.Error:
             self.stop("Couldn’t start the speech helper or audio player.")
@@ -109,10 +248,14 @@ class Speaker:
         if self.process is not process:
             return  # Cancelled, or another button has already started.
         self.process = None
-        if key is None:
+        if key is LOCAL_SPEECH:
+            self.stop(None if ok else
+                      "Couldn’t play local speech. Check the system voice and audio output.")
+        elif key is None:
             self.stop(None if ok else "Couldn’t play audio. Check the audio output.")
         elif not ok or not audio.get_size():
-            self.stop("Couldn’t load pronunciation. Check your connection and proxy.")
+            self.stop("Couldn’t load online speech (Edge TTS). Check your connection "
+                      "and proxy, or choose Local speech.")
         else:
             self.cache[self.active] = (key, audio)
             self.play(audio)
@@ -145,11 +288,13 @@ def _player_path(name):
 def _player_hint():
     if sys.platform == "win32":
         return ("Install FFmpeg and put ffplay.exe on PATH, or set TRIO_AUDIO_PLAYER "
-                "to the player command.")
+                "to the player command. You can also choose Local speech in options.")
     if sys.platform == "darwin":
         return ("Install FFmpeg with ffplay (for example brew install ffmpeg), or set "
-                "TRIO_AUDIO_PLAYER to another MP3 player command.")
-    return "Install FFmpeg and make ffplay available, or set TRIO_AUDIO_PLAYER."
+                "TRIO_AUDIO_PLAYER to another MP3 player command. You can also choose "
+                "Local speech in options.")
+    return ("Install FFmpeg and make ffplay available, set TRIO_AUDIO_PLAYER, or "
+            "choose Local speech in options.")
 
 
 def _player_command(platform=None):
@@ -221,17 +366,89 @@ class TkSpeaker:
         self.stop()
         if same or not text.strip():
             return
+        try:
+            plan = speech_plan()
+        except Exception:
+            self._notify(None, "idle", "Couldn’t choose a speech backend.")
+            return
+        if plan.kind in ("off", "error"):
+            self._notify(None, "idle", plan.message)
+            return
         key = (language, text)
         with self._lock:
             self.active = row
             token = object()
             self._token = token
+        if plan.kind == "local":
+            self._start_local(plan.voice, token, row, language, text)
+            return
         cached = self.cache.get(row)
         if cached and cached[0] == key:
             self._play(cached[1], token)
             return
         self._notify(row, "loading")
         Thread(target=self._load, args=(token, row, language, text, key), daemon=True).start()
+
+    def _start_local(self, voice, token, row, language, text):
+        try:
+            command, data = local_speech_command(voice, text, language)
+        except Exception:
+            if self._current(token):
+                self.stop("Couldn’t start local speech. " + local_speech_hint())
+            return
+        if not self._current(token):
+            return
+        self._notify(row, "playing")
+        popen_options = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+        if data is not None:
+            popen_options["stdin"] = subprocess.PIPE
+        if sys.platform == "win32":
+            popen_options["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            process = subprocess.Popen(command, **popen_options)
+        except (OSError, subprocess.SubprocessError):
+            if self._current(token):
+                self.stop("Couldn’t start local speech. " + local_speech_hint())
+            return
+        with self._lock:
+            if self._token is not token:
+                try:
+                    process.terminate()
+                except OSError:
+                    pass
+                return
+            self.process = process
+        Thread(target=self._wait_local, args=(process, token, data), daemon=True).start()
+
+    def _wait_local(self, process, token, data=None):
+        if data is not None and process.stdin is not None:
+            try:
+                process.stdin.write(data)
+                process.stdin.close()
+            except (BrokenPipeError, OSError, ValueError):
+                pass
+        timed_out = False
+        try:
+            ok = process.wait(timeout=PLAYER_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            ok = 1
+            try:
+                process.kill()
+                process.wait(timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        except (OSError, subprocess.SubprocessError):
+            ok = 1
+        with self._lock:
+            if self._token is not token or self.process is not process:
+                return
+        if timed_out:
+            error = "Local speech timed out. Check the system speech command."
+        else:
+            error = (None if ok == 0 else
+                     "Couldn’t play local speech. Check the system voice and audio output.")
+        self.stop(error)
 
     def _current(self, token):
         with self._lock:
@@ -240,13 +457,20 @@ class TkSpeaker:
     def _load(self, token, row, language, text, key):
         try:
             audio = asyncio.run(synthesize(text, language, tts_proxy()))
+        except ImportError:
+            if self._current(token):
+                self.stop("Online speech needs the optional edge-tts package "
+                          "(`pip install edge-tts`), or choose Local speech.")
+            return
         except Exception:
             if self._current(token):
-                self.stop("Couldn’t load pronunciation. Check your connection and proxy.")
+                self.stop("Couldn’t load online speech (Edge TTS). Check your connection "
+                          "and proxy, or choose Local speech.")
             return
         if not audio:
             if self._current(token):
-                self.stop("Couldn’t load pronunciation. Check your connection and proxy.")
+                self.stop("Couldn’t load online speech (Edge TTS). Check your connection "
+                          "and proxy, or choose Local speech.")
             return
         if self._current(token):
             self.cache[row] = (key, audio)

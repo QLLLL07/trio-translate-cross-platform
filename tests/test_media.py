@@ -298,6 +298,40 @@ class OcrIntegrationTests(unittest.TestCase):
 
 
 class SpeechTests(unittest.TestCase):
+    def test_local_speech_discovery_commands_and_modes(self):
+        def available(mapping):
+            return lambda name: mapping.get(name)
+
+        linux = speech.discover_local_voice(
+            "linux", available({"espeak-ng": "/usr/bin/espeak-ng"}))
+        self.assertEqual(linux.id, "espeak-ng")
+        command, data = speech.local_speech_command(linux, "東京", "ja")
+        self.assertEqual(command[0], "/usr/bin/espeak-ng")
+        self.assertIn("cmn", speech.local_speech_command(linux, "你好", "zh-CN")[0])
+        self.assertEqual(data, "東京".encode())
+
+        mac = speech.discover_local_voice("darwin", available({"say": "/usr/bin/say"}))
+        self.assertEqual(mac.id, "say")
+        command, data = speech.local_speech_command(mac, "hello", "en")
+        self.assertIn("hello", command)
+        self.assertIsNone(data)
+
+        win = speech.discover_local_voice(
+            "win32", available({"powershell": "powershell.exe"}))
+        self.assertEqual(win.id, "sapi")
+        command, data = speech.local_speech_command(win, "你好", "zh-CN")
+        self.assertEqual(command[0], "powershell.exe")
+        self.assertIn("System.Speech", command[-1])
+        self.assertIsNone(data)
+
+        self.assertEqual(speech.speech_plan("off").kind, "off")
+        with patch.object(speech, "discover_local_voice", return_value=None):
+            self.assertEqual(speech.speech_plan("local").kind, "error")
+            self.assertEqual(speech.speech_plan("auto").kind, "online")
+        with patch.object(speech, "discover_local_voice", return_value=linux):
+            self.assertEqual(speech.speech_plan("auto").kind, "local")
+            self.assertEqual(speech.speech_plan("online").kind, "online")
+
     def test_voices_use_requested_text_and_proxy_only(self):
         communicate = Mock()
         fake_edge_tts = ModuleType("edge_tts")
@@ -312,11 +346,11 @@ class SpeechTests(unittest.TestCase):
         with patch.dict(sys.modules, {"edge_tts": fake_edge_tts}):
             for lang, phrase, locale in [("en", "Tokyo", "en-US"), ("ja", "東京", "ja-JP"),
                                           ("zh-CN", "东京", "zh-CN")]:
-                data = asyncio.run(speech.synthesize(phrase, lang, "http://localhost:10808"))
+                data = asyncio.run(speech.synthesize(phrase, lang, "http://localhost:8080"))
                 self.assertEqual(data, b"aabb")
                 self.assertEqual(communicate.call_args.args[0], phrase)
                 self.assertTrue(communicate.call_args.args[1].startswith(locale))
-                self.assertEqual(communicate.call_args.kwargs["proxy"], "http://localhost:10808")
+                self.assertEqual(communicate.call_args.kwargs["proxy"], "http://localhost:8080")
 
     def test_replay_and_reset(self):
         player = speech.Speaker(Mock())

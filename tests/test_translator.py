@@ -3,6 +3,7 @@
 import json
 from io import BytesIO
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -117,9 +118,83 @@ class ProviderTests(unittest.TestCase):
 
     def test_desktop_proxy(self):
         file = self.cooldown.parent / "settings.toml"
-        file.write_text('proxy = "http://127.0.0.1:10808"\nprovider = "google"')
+        file.write_text('proxy = "http://proxy.example:8080"\nprovider = "google"')
         with patch.dict(t.os.environ, {}, clear=True):
-            self.assertEqual(t.settings(file), t.Settings("http://127.0.0.1:10808", "google"))
+            self.assertEqual(t.settings(file),
+                             t.Settings("http://proxy.example:8080", "google", "online"))
+
+    def test_settings_backend_speech_and_legacy_provider(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "settings.toml"
+            file.write_text('provider = "mymemory"\n', encoding="utf-8")
+            with patch.dict(t.os.environ, {}, clear=True):
+                config = t.settings(file)
+            self.assertEqual((config.backend, config.provider, config.speech),
+                             ("online", "mymemory", "auto"))
+            file.write_text('provider = "local"\nspeech = "off"\n', encoding="utf-8")
+            with patch.dict(t.os.environ, {}, clear=True):
+                config = t.settings(file)
+            self.assertEqual((config.backend, config.provider, config.speech),
+                             ("local", "auto", "off"))
+            file.write_text('backend = "auto"\nspeech_backend = "local"\n', encoding="utf-8")
+            with patch.dict(t.os.environ, {}, clear=True):
+                config = t.settings(file)
+            self.assertEqual((config.backend, config.speech), ("auto", "local"))
+            file.write_text('backend = "invalid"\n', encoding="utf-8")
+            with self.assertRaises(t.TranslationError):
+                t.settings(file)
+
+    def test_update_setting_persists_without_network(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "settings.toml"
+            with patch.dict(t.os.environ, {}, clear=True):
+                saved = t.update_setting("backend", "local", file)
+            self.assertEqual((saved.proxy, saved.backend), ("", "local"))
+            with patch.dict(t.os.environ, {}, clear=True):
+                self.assertEqual(t.update_setting("speech", "off", file).speech, "off")
+            with patch.dict(t.os.environ, {}, clear=True):
+                loaded = t.settings(file)
+            self.assertEqual((loaded.backend, loaded.speech), ("local", "off"))
+            with self.assertRaises(t.TranslationError):
+                t.update_setting("backend", "invalid", file)
+
+    def test_update_setting_does_not_persist_environment_proxy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "settings.toml"
+            with patch.dict(t.os.environ, {"HTTPS_PROXY": "http://env-proxy:8080"}, clear=True):
+                t.update_setting("backend", "local", file)
+            self.assertIn('proxy = ""', file.read_text(encoding="utf-8"))
+            self.assertNotIn("env-proxy", file.read_text(encoding="utf-8"))
+
+    def test_local_backend_unavailable_is_clear_and_offline(self):
+        with patch.dict(sys.modules, {"argostranslate": None,
+                                      "argostranslate.translate": None}), \
+                patch("translator.build_opener") as opener:
+            with self.assertRaisesRegex(t.TranslationError, "Argos"):
+                t.translate("hello", "en", "ja", t.Settings(backend="local"))
+        opener.assert_not_called()
+
+    def test_local_missing_model_gives_next_step(self):
+        fake = type("FakeArgos", (), {"get_installed_languages": staticmethod(lambda: [])})()
+        with patch.object(t, "_load_argos", return_value=fake), \
+                patch("translator.build_opener") as opener:
+            with self.assertRaisesRegex(t.TranslationError, "No local Argos"):
+                t.translate("hello", "en", "ja", t.Settings(backend="local"))
+        opener.assert_not_called()
+
+    def test_auto_fallback_tries_local_and_reports_offline_reason(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cooldown = Path(tmp) / "limited"
+            with patch.object(t, "COOLDOWN", cooldown), \
+                    patch("translator.build_opener") as build, \
+                    patch.dict(sys.modules, {"argostranslate": None,
+                                             "argostranslate.translate": None}):
+                build.return_value.open.side_effect = OSError("offline")
+                with self.assertRaises(t.TranslationError) as caught:
+                    t.translate("hello", "en", "ja", t.Settings(backend="auto"))
+        self.assertIn("Local fallback", str(caught.exception))
+        self.assertIn("Argos", str(caught.exception))
+        self.assertEqual(build.return_value.open.call_count, 1)
 
 
 class InstallTests(unittest.TestCase):
