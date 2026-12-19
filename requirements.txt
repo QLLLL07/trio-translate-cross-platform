@@ -12,6 +12,10 @@ Pillow>=10.0
 #   Local OCR (screenshots):             pip install rapidocr==3.10.1 onnxruntime==1.32.0
 #   Offline translation (Argos):         pip install argostranslate
 #   GTK front end on Linux:              use system packages (python3-gi, gir1.2-gtk-4.0)
+# Packaged builds bundle pip and can install the first three allowlisted
+# optional feature groups at runtime into the user data directory; the pip
+# commands above are for source checkouts. Argos language models are always a
+# separate explicit step.
 #
 # Platform/system notes:
 # - Tk front end: Tk support (python3-tk on Linux; bundled with python.org on Windows/macOS)

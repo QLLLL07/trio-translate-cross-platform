@@ -474,8 +474,9 @@ def recognize(png):
             lines = [line.strip() for line in (result.txts or ()) if line.strip()]
     except ImportError:
         raise CaptureError(
-            "Local text recognition needs the optional OCR packages. Install them with "
-            "`pip install rapidocr onnxruntime` and try again."
+            "Local text recognition needs the optional OCR packages. Install the "
+            "Local OCR feature in Trio's optional-feature installer (packaged builds), "
+            "or run `pip install rapidocr onnxruntime` in a source checkout, then try again."
         ) from None
     except Exception as error:
         raise CaptureError("Local text recognition failed. Try another region.") from error

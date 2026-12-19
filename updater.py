@@ -1146,12 +1146,22 @@ $ErrorFile = $env:TRIO_UPDATE_ERROR_FILE
 $StageDir = $env:TRIO_UPDATE_STAGE_DIR
 $script:movedOld = $false
 $script:movedNew = $false
+$script:serviceStopped = $false
 
 function Launch-App([string]$exePath) {
     if (-not $exePath) { return }
     if (Test-Path -LiteralPath $exePath) {
         try {
             Start-Process -FilePath $exePath -WorkingDirectory (Split-Path -Parent $exePath) | Out-Null
+        } catch {}
+    }
+}
+
+function Start-TrioService([string]$exePath) {
+    if (-not $exePath) { return }
+    if (Test-Path -LiteralPath $exePath) {
+        try {
+            Start-Process -FilePath $exePath -ArgumentList '--service' -WorkingDirectory (Split-Path -Parent $exePath) -WindowStyle Hidden | Out-Null
         } catch {}
     }
 }
@@ -1171,6 +1181,9 @@ function Fail-Update([string]$message) {
     try {
         Set-Content -LiteralPath $ErrorFile -Value $message -Encoding UTF8 -ErrorAction Stop
     } catch {}
+    if ($script:serviceStopped) {
+        Start-TrioService $Exe
+    }
     Launch-App $Exe
     exit 1
 }
@@ -1197,6 +1210,7 @@ if ($ServicePid -match '^[0-9]+$') {
     if (Get-Process -Id ([int]$ServicePid) -ErrorAction SilentlyContinue) {
         Fail-Update "The Trio shortcut service was still running after waiting, so the update was cancelled. Your current version is unchanged. Close any other Trio windows, then try the update again."
     }
+    $script:serviceStopped = $true
 }
 try {
     if (Test-Path -LiteralPath $App) {
@@ -1216,10 +1230,8 @@ if (-not (Test-Path -LiteralPath $Exe)) {
     Fail-Update "The downloaded update is incomplete (the Trio executable is missing). The previous version was restored. Download the update again."
 }
 $working = Split-Path -Parent $Exe
-if ($ServicePid -match '^[0-9]+$') {
-    try {
-        Start-Process -FilePath $Exe -ArgumentList '--service' -WorkingDirectory $working -WindowStyle Hidden | Out-Null
-    } catch {}
+if ($script:serviceStopped) {
+    Start-TrioService $Exe
 }
 try {
     Start-Process -FilePath $Exe -WorkingDirectory $working | Out-Null

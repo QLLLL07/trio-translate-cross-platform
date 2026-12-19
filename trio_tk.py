@@ -2,6 +2,7 @@
 """Minimal cross-platform Tk front end for Trio Translate. No PyGObject needed."""
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 import os
 import queue
 import sys
@@ -9,15 +10,19 @@ import threading
 from pathlib import Path
 
 import actions
+import hotkeys
 import instance
+import optional_packages
 import runtime
+import service as shortcut_service
 import updater
 from capture import CaptureError, enable_windows_dpi_awareness, grab_region, recognize
 from speech import TkSpeaker
 from translator import (BACKEND_CHOICES, LANGUAGES, LIMIT, SPEECH_CHOICES,
-                        Settings, TranslationError, backend_status, han_hint,
-                        request_source, settings, source_hint, targets, translate,
-                        update_setting)
+                        Settings, TranslationError, backend_status,
+                        configured_proxy, han_hint, request_source,
+                        resolved_hotkeys, save_settings, settings, source_hint,
+                        targets, translate, update_setting)
 
 try:
     import tkinter as tk
@@ -46,6 +51,614 @@ SPEECH_CODE_BY_LABEL = {label: code for code, label in SPEECH_CHOICES}
 
 def _clipboard_failure_message():
     return "No text on the clipboard."
+
+
+_TK_KEY_ALIASES = {
+    "space": "Space",
+    "return": "Enter",
+    "kp_enter": "Enter",
+    "tab": "Tab",
+    "backspace": "Backspace",
+    "delete": "Delete",
+    "insert": "Insert",
+    "home": "Home",
+    "end": "End",
+    "prior": "PageUp",
+    "next": "PageDown",
+    "pgup": "PageUp",
+    "pgdown": "PageDown",
+    "up": "Up",
+    "down": "Down",
+    "left": "Left",
+    "right": "Right",
+    "print": "PrintScreen",
+    "printscreen": "PrintScreen",
+    "escape": "Escape",
+}
+
+
+def _tk_modifier_name(keysym):
+    lower = (keysym or "").lower()
+    if lower in ("control_l", "control_r", "ctrl_l", "ctrl_r",
+                 "control", "ctrl"):
+        return "Ctrl"
+    if lower in ("shift_l", "shift_r", "shift"):
+        return "Shift"
+    if lower in ("alt_l", "alt_r", "option_l", "option_r", "alt", "option"):
+        return "Alt"
+    if lower in (
+            "super_l", "super_r", "win_l", "win_r", "windows_l", "windows_r",
+            "command", "command_l", "command_r", "cmd_l", "cmd_r",
+            "meta_l", "meta_r", "meta"):
+        return "Super"
+    return None
+
+
+def _is_tk_lock_key(keysym):
+    return (keysym or "").lower() in ("caps_lock", "num_lock", "scroll_lock")
+
+
+def _tk_key_name(keysym):
+    lower = keysym.lower()
+    if lower in _TK_KEY_ALIASES:
+        return _TK_KEY_ALIASES[lower]
+    if len(keysym) == 1 and keysym.isascii() and keysym.isalnum():
+        return keysym.upper()
+    if len(lower) >= 2 and lower[0] == "f" and lower[1:].isdigit():
+        number = int(lower[1:])
+        if 1 <= number <= 24:
+            return f"F{number}"
+    raise hotkeys.HotkeyError(
+        f"Unsupported key {keysym!r}. Use a letter, digit, F1-F24, Space, "
+        "Enter, Tab, PageUp, Home or another named key.")
+
+
+def _tk_state_modifiers(state, platform=None):
+    try:
+        state = int(state)
+    except (TypeError, ValueError):
+        state = 0
+    modifiers = set()
+    if state & 0x0001:
+        modifiers.add("Shift")
+    if state & 0x0004:
+        modifiers.add("Ctrl")
+    kind = hotkeys.normalize_platform(platform)
+    if kind == "macos":
+        # Tk exposes Command/Option through the Mod bits; held-modifier key
+        # events also feed the recorder so either convention is recognised.
+        if state & 0x0008:
+            modifiers.add("Alt")
+        if state & 0x0010:
+            modifiers.add("Super")
+        if state & 0x0040:
+            modifiers.add("Super")
+        if state & 0x0100:
+            modifiers.add("Super")
+        if state & 0x0200:
+            modifiers.add("Shift")
+        if state & 0x0800:
+            modifiers.add("Alt")
+        if state & 0x1000:
+            modifiers.add("Ctrl")
+    else:
+        if state & 0x0008 or state & 0x20000:
+            modifiers.add("Alt")
+        if state & 0x0040:
+            modifiers.add("Super")
+    return modifiers
+
+
+def hotkey_from_tk_event(keysym, state=0, held_modifiers=(), platform=None):
+    """Format a Tk key event as a hotkeys.py binding, or None for modifiers."""
+    if not keysym:
+        return None
+    if _tk_modifier_name(keysym) is not None or _is_tk_lock_key(keysym):
+        return None
+    key = _tk_key_name(keysym)
+    modifiers = _tk_state_modifiers(state, platform)
+    for modifier in held_modifiers or ():
+        if modifier in ("Ctrl", "Alt", "Shift", "Super"):
+            modifiers.add(modifier)
+    if not modifiers:
+        raise hotkeys.HotkeyError(
+            "Include at least one modifier: Ctrl, Alt, Shift or Super.")
+    ordered = [name for name in ("Ctrl", "Alt", "Shift", "Super")
+               if name in modifiers]
+    return hotkeys.normalize_binding("+".join((*ordered, key)))
+
+
+def platform_hotkey_hint():
+    kind = hotkeys.normalize_platform(sys.platform)
+    if kind == "windows":
+        return ("Saving applies global hotkeys immediately by safely reloading "
+                "Trio's background shortcut service without forcing any "
+                "process to exit.")
+    if kind == "macos":
+        return ("Saving writes settings.toml only. Restart the background "
+                "shortcut service (or log out and back in) to apply new "
+                "hotkeys; this dialog does not change installer files.")
+    if kind == "linux":
+        session = hotkeys.linux_session()
+        if session["niri"]:
+            return ("Linux/niri: saving writes settings.toml only and does not "
+                    "update niri's config.kdl. Run install.py again to "
+                    "regenerate the Trio binds there.")
+        if session["wayland"]:
+            return ("This Wayland desktop does not let Trio register global "
+                    "hotkeys. Saving writes settings.toml only; assign desktop "
+                    "shortcuts to trio-translate --invoke, --selection and "
+                    "--screen.")
+        return ("Saving writes settings.toml only. Restart the background "
+                "shortcut service (or log out and back in) to apply new "
+                "hotkeys; this dialog does not change installer files.")
+    return ("Saving writes settings.toml only. Restart the background "
+            "shortcut service to apply new hotkeys.")
+
+
+def platform_save_note():
+    kind = hotkeys.normalize_platform(sys.platform)
+    if kind == "windows":
+        return "Applying global hotkeys through the background service…"
+    if kind == "macos":
+        return ("Restart the background shortcut service (or log out and back "
+                "in) to apply new hotkeys.")
+    if kind == "linux":
+        session = hotkeys.linux_session()
+        if session["niri"]:
+            return "Run install.py again to update niri's config.kdl."
+        if session["wayland"]:
+            return ("Assign desktop shortcuts to trio-translate; Wayland does "
+                    "not allow Trio to register global hotkeys.")
+        return ("Restart the background shortcut service (or log out and back "
+                "in) to apply new hotkeys.")
+    return "Restart the background shortcut service to apply new hotkeys."
+
+
+class SettingsDialog:
+    """Compact Tk settings dialog: hotkey recording and optional features."""
+
+    FEATURE_INFO = (
+        "Optional features are downloaded only when you select them and click "
+        "Install selected. Offline installs only the Argos Translate runtime; "
+        "language models are a separate explicit step and are not downloaded "
+        "here. OCR recognition runs locally on this device. Edge TTS contacts "
+        "the online service only when you click Speak, and playback may still "
+        "need an audio player (ffplay, afplay or TRIO_AUDIO_PLAYER)."
+    )
+
+    def __init__(self, app):
+        self.app = app
+        self.closed = False
+        self.recording = None
+        self._held_modifiers = set()
+        self.installing = False
+        self._install_job = None
+        self.hotkey_vars = {}
+        self.hotkey_entries = {}
+        self.record_buttons = {}
+        self.feature_vars = {}
+        self.feature_status_vars = {}
+        self.feature_status_labels = {}
+        self.feature_names = []
+
+        self.window = tk.Toplevel(app.root)
+        self.window.title("Trio Translate settings")
+        self.window.transient(app.root)
+        self.window.resizable(True, True)
+        self.window.geometry("700x700")
+        self.window.minsize(600, 520)
+        self.window.protocol("WM_DELETE_WINDOW", self.close)
+        self.window.bind("<KeyPress>", self._on_key_press)
+        self.window.bind("<KeyRelease>", self._on_key_release)
+
+        frame = ttk.Frame(self.window, padding=14)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text="Trio Translate settings",
+                  font=("TkDefaultFont", 13, "bold")).pack(anchor="w")
+
+        ttk.Label(frame, text="Global hotkeys",
+                  font=("TkDefaultFont", 11, "bold")).pack(anchor="w", pady=(12, 4))
+        hotkey_frame = ttk.Frame(frame)
+        hotkey_frame.pack(fill="x")
+        hotkey_frame.columnconfigure(1, weight=1)
+        current = resolved_hotkeys(app.config)
+        for row, action in enumerate(hotkeys.ACTIONS):
+            label = ttk.Label(
+                hotkey_frame,
+                text=f"{hotkeys.ACTION_LABELS[action]} ({action})",
+                width=33,
+            )
+            label.grid(row=row, column=0, sticky="w", pady=3)
+            var = tk.StringVar(value=current.get(action, ""))
+            entry = ttk.Entry(hotkey_frame, textvariable=var, width=22)
+            entry.grid(row=row, column=1, sticky="ew", padx=(6, 6), pady=3)
+            button = ttk.Button(
+                hotkey_frame, text="Record", width=10,
+                command=lambda name=action: self.start_recording(name))
+            button.grid(row=row, column=2, sticky="e", pady=3)
+            self.hotkey_vars[action] = var
+            self.hotkey_entries[action] = entry
+            self.record_buttons[action] = button
+        ttk.Label(
+            frame,
+            text=("Click Record, then press a combination (Ctrl/Alt/Shift/Super "
+                  "+ key). Esc cancels recording. You can also edit a binding "
+                  "directly."),
+            foreground="#5b6670", wraplength=640, justify="left",
+            anchor="w").pack(fill="x", pady=(4, 0))
+        ttk.Label(
+            frame, text=platform_hotkey_hint(), foreground="#5b6670",
+            wraplength=640, justify="left", anchor="w").pack(fill="x", pady=(4, 0))
+
+        ttk.Separator(frame).pack(fill="x", pady=(10, 8))
+        ttk.Label(frame, text="Optional features",
+                  font=("TkDefaultFont", 11, "bold")).pack(anchor="w")
+        ttk.Label(
+            frame, text=self.FEATURE_INFO, foreground="#5b6670",
+            wraplength=640, justify="left", anchor="w").pack(fill="x", pady=(2, 4))
+        self.progress_var = tk.StringVar(value="")
+        self.progress_label = tk.Label(
+            frame, textvariable=self.progress_var, justify="left", anchor="w",
+            wraplength=640, fg="#5b6670")
+        self.status_var = tk.StringVar(value="")
+        self.status_label = tk.Label(
+            frame, textvariable=self.status_var, justify="left", anchor="w",
+            wraplength=640, fg="#5b6670")
+        self.features_frame = ttk.Frame(frame)
+        self.features_frame.pack(fill="both", expand=True)
+        self._refresh_features()
+
+        self.progress_label.pack(fill="x", pady=(4, 0))
+        self.status_label.pack(fill="x", pady=(2, 6))
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill="x", side="bottom")
+        self.close_button = ttk.Button(buttons, text="Close", command=self.close)
+        self.close_button.pack(side="right")
+        self.save_button = ttk.Button(buttons, text="Save settings", command=self.save)
+        self.save_button.pack(side="right", padx=(0, 8))
+        self.install_button = ttk.Button(
+            buttons, text="Install selected", command=self.install_selected)
+        self.install_button.pack(side="left")
+
+    # ---- small status helpers -------------------------------------------------
+    def _set_status(self, text, style="quiet"):
+        if self.closed:
+            return
+        colors = {"success": "#087443", "quiet": "#5b6670",
+                  "alert": "#b42318", "info": "#5b6670"}
+        try:
+            self.status_var.set(text)
+            self.status_label.configure(fg=colors.get(style, "#5b6670"))
+        except tk.TclError:
+            pass
+
+    def _set_progress(self, text, style="quiet"):
+        if self.closed:
+            return
+        colors = {"success": "#087443", "quiet": "#5b6670",
+                  "alert": "#b42318", "info": "#5b6670"}
+        try:
+            self.progress_var.set(text)
+            self.progress_label.configure(fg=colors.get(style, "#5b6670"))
+        except tk.TclError:
+            pass
+
+    # ---- global hotkeys -------------------------------------------------------
+    def start_recording(self, action):
+        if self.closed or self.recording is not None or action not in self.hotkey_vars:
+            return
+        self.recording = action
+        self._held_modifiers = set()
+        for entry in self.hotkey_entries.values():
+            entry.configure(state="disabled")
+        for name, button in self.record_buttons.items():
+            button.configure(
+                state="disabled", text="Press keys…" if name == action else "Record")
+        try:
+            self.window.focus_set()
+            self.window.focus_force()
+        except tk.TclError:
+            pass
+        self._set_status(
+            f"Recording {hotkeys.ACTION_LABELS[action]}. Press a combination; "
+            "Esc cancels.", "info")
+
+    def _stop_recording(self):
+        self.recording = None
+        self._held_modifiers = set()
+        if self.closed:
+            return
+        for entry in self.hotkey_entries.values():
+            try:
+                entry.configure(state="normal")
+            except tk.TclError:
+                pass
+        for button in self.record_buttons.values():
+            try:
+                button.configure(state="normal", text="Record")
+            except tk.TclError:
+                pass
+
+    def cancel_recording(self):
+        if self.recording is None:
+            return
+        self._stop_recording()
+        self._set_status("Recording cancelled.", "quiet")
+
+    def _on_key_release(self, event):
+        if self.closed or self.recording is None:
+            return None
+        modifier = _tk_modifier_name(getattr(event, "keysym", ""))
+        if modifier is not None:
+            self._held_modifiers.discard(modifier)
+        return None
+
+    def _on_key_press(self, event):
+        if self.closed:
+            return None
+        keysym = getattr(event, "keysym", "")
+        if (keysym or "").lower() == "escape":
+            if self.recording is not None:
+                self.cancel_recording()
+            else:
+                self.close()
+            return "break"
+        if self.recording is None:
+            return None
+        modifier = _tk_modifier_name(keysym)
+        if modifier is not None:
+            self._held_modifiers.add(modifier)
+            self._set_status(
+                f"{modifier} held. Press a main key, or Esc to cancel.", "info")
+            return "break"
+        if _is_tk_lock_key(keysym):
+            return "break"
+        try:
+            binding = hotkey_from_tk_event(
+                keysym, getattr(event, "state", 0),
+                self._held_modifiers, sys.platform)
+        except hotkeys.HotkeyError as error:
+            self._set_status(str(error), "alert")
+            return "break"
+        action = self.recording
+        self.hotkey_vars[action].set(binding)
+        self._stop_recording()
+        self._set_status(
+            f"Recorded {hotkeys.ACTION_LABELS[action]}: {binding}", "success")
+        return "break"
+
+    # ---- save -----------------------------------------------------------------
+    def _save_failed(self, message):
+        self._set_status(message, "alert")
+        self.app.notice(message, "alert")
+
+    def save(self):
+        if self.closed:
+            return False
+        if self.recording is not None:
+            self._stop_recording()
+        raw = {
+            action: self.hotkey_vars[action].get().strip()
+            for action in hotkeys.ACTIONS
+        }
+        try:
+            validated = hotkeys.validate_bindings(raw, platform=sys.platform)
+        except hotkeys.HotkeyError as error:
+            self._save_failed(str(error))
+            return False
+        try:
+            config = replace(
+                self.app.config,
+                proxy=configured_proxy(),
+                hotkey_invoke=validated["invoke"],
+                hotkey_selection=validated["selection"],
+                hotkey_screenshot=validated["screenshot"],
+            )
+            saved_config = save_settings(config)
+        except TranslationError as error:
+            self._save_failed(str(error))
+            return False
+        except Exception as error:
+            self._save_failed(f"Couldn’t save settings: {error}")
+            return False
+        if not self.app.reload_config():
+            self.app.config = saved_config
+            self.app._apply_config_ui()
+        self.app.notice("Settings saved.", "success")
+        self._set_status("Settings saved.", "success")
+        if sys.platform == "win32":
+            self._set_status(
+                "Settings saved. Applying global hotkeys through the background "
+                "shortcut service…", "info")
+            self._apply_windows_hotkeys()
+        else:
+            self._set_status(
+                "Settings saved. " + platform_save_note(), "success")
+        return True
+
+    def _apply_windows_hotkeys(self):
+        stamp = shortcut_service.settings_stamp()
+        try:
+            job = self.app.workers.submit(
+                shortcut_service.ensure_service_started, 3.0, stamp)
+        except Exception as error:
+            self._service_finished(
+                False, f"Couldn’t start the background shortcut service: {error}")
+            return
+
+        def done(future):
+            try:
+                ok, message = future.result()
+            except Exception as error:
+                ok, message = False, f"Couldn’t apply global hotkeys: {error}"
+            self.app.dispatch(lambda: self._service_finished(ok, message))
+
+        job.add_done_callback(done)
+
+    def _service_finished(self, ok, message):
+        if self.closed or not self.app.alive:
+            return
+        if ok:
+            self._set_status("Settings saved. Global hotkeys applied.", "success")
+            self.app.notice("Global hotkeys applied.", "success")
+        else:
+            text = f"Settings saved, but global hotkeys couldn’t be applied: {message}"
+            self._set_status(text, "alert")
+            self.app.notice(text, "alert")
+
+    # ---- optional features ----------------------------------------------------
+    def _refresh_features(self):
+        try:
+            features = optional_packages.list_features()
+        except Exception as error:
+            features = []
+            self._set_progress(
+                f"Couldn’t read optional feature status: {error}", "alert")
+        for child in self.features_frame.winfo_children():
+            child.destroy()
+        self.feature_names = []
+        self.feature_status_labels = {}
+        for feature in features:
+            name = feature.get("name")
+            if not name:
+                continue
+            self.feature_names.append(name)
+            var = self.feature_vars.get(name)
+            if var is None:
+                var = tk.BooleanVar(value=False)
+                self.feature_vars[name] = var
+            status_var = self.feature_status_vars.get(name)
+            if status_var is None:
+                status_var = tk.StringVar(value="")
+                self.feature_status_vars[name] = status_var
+            installed = bool(feature.get("installed"))
+            status_var.set("Installed" if installed else "Not installed")
+            row = ttk.Frame(self.features_frame, padding=(0, 4))
+            row.pack(fill="x")
+            header = ttk.Frame(row)
+            header.pack(fill="x")
+            ttk.Checkbutton(
+                header, text=feature.get("title") or name,
+                variable=var).pack(side="left")
+            status_label = ttk.Label(
+                header, textvariable=status_var,
+                foreground="#087443" if installed else "#b42318")
+            status_label.pack(side="right")
+            self.feature_status_labels[name] = status_label
+            description = feature.get("description") or ""
+            if description:
+                ttk.Label(
+                    row, text=description, wraplength=620, justify="left",
+                    anchor="w").pack(fill="x", padx=(22, 0))
+            packages = feature.get("packages") or feature.get("requirements") or ()
+            if packages:
+                ttk.Label(
+                    row,
+                    text="Packages: " + ", ".join(str(item) for item in packages),
+                    foreground="#5b6670", wraplength=620, justify="left",
+                    anchor="w").pack(fill="x", padx=(22, 0))
+            note = feature.get("note") or ""
+            if note:
+                ttk.Label(
+                    row, text=note, foreground="#5b6670", wraplength=620,
+                    justify="left", anchor="w").pack(fill="x", padx=(22, 0))
+
+    def install_selected(self):
+        if self.closed or self.installing:
+            return
+        selected = tuple(
+            name for name in self.feature_names
+            if self.feature_vars.get(name) is not None
+            and self.feature_vars[name].get()
+        )
+        if not selected:
+            message = "Select at least one optional feature to install."
+            self._set_status(message, "alert")
+            self.app.notice(message, "alert")
+            return
+        self.installing = True
+        try:
+            self.install_button.configure(state="disabled")
+        except tk.TclError:
+            return
+        self._set_progress("Preparing optional feature installation…", "info")
+        self._set_status("", "quiet")
+
+        def progress(message):
+            text = str(message)
+            self.app.dispatch(lambda: self._install_progress(text))
+
+        try:
+            job = self.app.workers.submit(
+                optional_packages.install_features, selected, progress=progress)
+        except Exception as error:
+            self.installing = False
+            try:
+                self.install_button.configure(state="normal")
+            except tk.TclError:
+                pass
+            message = f"Couldn’t start optional feature installation: {error}"
+            self._set_progress(message, "alert")
+            self.app.notice(message, "alert")
+            return
+        self._install_job = job
+
+        def done(future):
+            try:
+                result = future.result()
+                error = ""
+            except Exception as exc:
+                result, error = None, str(exc)
+            self.app.dispatch(lambda: self._install_done(result, error))
+
+        job.add_done_callback(done)
+
+    def _install_progress(self, message):
+        if self.closed or not self.app.alive or not self.installing:
+            return
+        self._set_progress(message, "info")
+
+    def _install_done(self, result, error):
+        if self.closed or not self.app.alive:
+            return
+        self.installing = False
+        try:
+            self.install_button.configure(state="normal")
+        except tk.TclError:
+            return
+        if error or result is None:
+            message = error or "Optional feature installation failed without a result."
+            self._set_progress(message, "alert")
+            self._set_status("Optional feature installation failed.", "alert")
+            self.app.notice(message, "alert")
+            return
+        message = getattr(result, "message", "") or str(result)
+        success = bool(getattr(result, "success", getattr(result, "ok", False)))
+        self._set_progress(message, "success" if success else "alert")
+        if success:
+            self._set_status("Optional features installed. Statuses refreshed.", "success")
+            self.app.notice(message, "success")
+            self._refresh_features()
+            self.app.reload_config()
+        else:
+            self._set_status("Optional feature installation failed.", "alert")
+            self.app.notice(message, "alert")
+            self._refresh_features()
+
+    # ---- lifecycle ------------------------------------------------------------
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        self.recording = None
+        self._held_modifiers.clear()
+        try:
+            self.window.destroy()
+        except tk.TclError:
+            pass
+        if self.app.settings_dialog is self:
+            self.app.settings_dialog = None
 
 
 class ResultPanel:
@@ -364,6 +977,7 @@ class TranslatorApp:
         self._filling = False
         self.alive = True
         self.server = None
+        self.settings_dialog = None
         self.update_dialog = None
         self.events = queue.Queue()
         self.workers = ThreadPoolExecutor(max_workers=3, thread_name_prefix="trio-tk")
@@ -390,6 +1004,9 @@ class TranslatorApp:
         self.update_button = ttk.Button(
             header, text="Check for updates", command=self.open_update_dialog)
         self.update_button.pack(side="right")
+        self.settings_button = ttk.Button(
+            header, text="Settings", command=self.open_settings_dialog)
+        self.settings_button.pack(side="right", padx=(0, 6))
         ttk.Label(header, textvariable=self.provider_var,
                   foreground="#5b6670").pack(side="right", padx=(0, 10))
 
@@ -517,6 +1134,9 @@ class TranslatorApp:
             return
         self.alive = False
         self.picking = False
+        if self.settings_dialog is not None:
+            self.settings_dialog.close()
+            self.settings_dialog = None
         if self.update_dialog is not None:
             self.update_dialog.closed = True
             self.update_dialog = None
@@ -563,6 +1183,18 @@ class TranslatorApp:
         self.backend_var.set(BACKEND_LABEL_BY_CODE.get(self.config.backend, ""))
         self.speech_var.set(SPEECH_LABEL_BY_CODE.get(self.config.speech, ""))
         self.provider_var.set(backend_status(self.config))
+
+    def reload_config(self):
+        """Reload settings after a save/install and refresh status widgets."""
+        try:
+            self.config = settings()
+            self.config_error = ""
+            ok = True
+        except TranslationError as error:
+            self.config_error = str(error)
+            ok = False
+        self._apply_config_ui()
+        return ok
 
     def _on_backend_selected(self, _event=None):
         code = BACKEND_CODE_BY_LABEL.get(self.backend_var.get())
@@ -880,6 +1512,19 @@ class TranslatorApp:
             if self.update_dialog is not None:
                 return
         self.update_dialog = UpdateDialog(self)
+
+    def open_settings_dialog(self):
+        if not self.alive:
+            return
+        if self.settings_dialog is not None and not self.settings_dialog.closed:
+            try:
+                self.settings_dialog.window.deiconify()
+                self.settings_dialog.window.lift()
+            except tk.TclError:
+                self.settings_dialog = None
+            if self.settings_dialog is not None:
+                return
+        self.settings_dialog = SettingsDialog(self)
 
     def handle_action(self, action, startup=False):
         if not self.alive:

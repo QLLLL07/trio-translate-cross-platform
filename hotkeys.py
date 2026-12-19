@@ -307,6 +307,7 @@ def validate_bindings(bindings, platform=None):
 
     Returns a dict with normalized bindings in the canonical action order.
     """
+    kind = normalize_platform(platform)
     result = {}
     seen = {}
     for action in ACTIONS:
@@ -314,6 +315,12 @@ def validate_bindings(bindings, platform=None):
             raise HotkeyError(f"Missing hotkey for action {action}.")
         normalized = normalize_binding(bindings[action], platform)
         modifiers, key = parse_binding(normalized)
+        if kind == "windows":
+            _windows_key(key)
+        elif kind == "macos":
+            _mac_key(key)
+        elif kind == "linux":
+            _x11_keysym(key)
         signature = (frozenset(modifiers), key)
         if signature in seen:
             raise HotkeyError(

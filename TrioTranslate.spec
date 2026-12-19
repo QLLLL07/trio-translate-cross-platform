@@ -20,6 +20,7 @@ hiddenimports = [
     "hotkeys",
     "install",
     "instance",
+    "optional_packages",
     "platforms",
     "readings",
     "runtime",
@@ -38,6 +39,19 @@ for package in ("pykakasi", "pypinyin", "ipadic", "fugashi", "jaconv"):
     datas += package_datas
     binaries += package_binaries
     hiddenimports += package_hidden
+
+# Packaged builds install allowlisted optional features at runtime through
+# pip's in-process CLI API.  Collect pip and all vendored modules/data so the
+# frozen app does not need a system Python or an external pip command.
+try:
+    pip_datas, pip_binaries, pip_hidden = collect_all("pip")
+except Exception as error:
+    raise SystemExit(
+        f"TrioTranslate.spec needs pip in the build environment: {error}"
+    ) from error
+datas += pip_datas
+binaries += pip_binaries
+hiddenimports += pip_hidden
 
 
 a = Analysis(

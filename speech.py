@@ -459,8 +459,10 @@ class TkSpeaker:
             audio = asyncio.run(synthesize(text, language, tts_proxy()))
         except ImportError:
             if self._current(token):
-                self.stop("Online speech needs the optional edge-tts package "
-                          "(`pip install edge-tts`), or choose Local speech.")
+                self.stop("Online speech needs the optional edge-tts package. "
+                          "Install the Online speech feature in Trio's optional-feature "
+                          "installer (packaged builds), or run `pip install edge-tts` in "
+                          "a source checkout, or choose Local speech.")
             return
         except Exception:
             if self._current(token):

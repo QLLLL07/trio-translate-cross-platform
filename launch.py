@@ -83,6 +83,13 @@ def main(argv=None):
             f"Trio Translate requires Python {MIN_PYTHON[0]}.{MIN_PYTHON[1]} or newer; "
             f"this is {sys.version.split()[0]}."
         )
+    # Activate the per-user runtime optional package directory before any
+    # application module tries to import optional features.
+    try:
+        import optional_packages
+        optional_packages.activate_dependency_path()
+    except Exception:
+        pass
     args = list(sys.argv[1:] if argv is None else argv)
     if "--version" in args:
         import build_info

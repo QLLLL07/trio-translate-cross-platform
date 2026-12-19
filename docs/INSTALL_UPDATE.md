@@ -38,9 +38,65 @@ error instead of downloading a mismatched package:
 The packaged application uses the Tk window on every platform. GTK 4 remains
 an optional front end only when running from a source checkout on Linux.
 The packages bundle the core translation/reading dependencies and Pillow.
-Optional Argos language models, Edge TTS, RapidOCR/ONNX Runtime, GTK and
-external screen-capture tools are not bundled; the app shows the existing
-optional-feature guidance when they are missing.
+Packaged builds also bundle `pip` so the app can install its fixed allowlist
+of optional feature packages at runtime. Optional Argos language models, GTK
+and external screen-capture tools are not bundled; the app shows guidance when
+optional features are missing.
+
+## Optional features and runtime downloads
+
+Packaged Trio builds install optional Python features on demand without a
+system Python or a source checkout. The installer only accepts these fixed
+feature names (arbitrary package names are rejected):
+
+| Feature | Package requirements |
+| --- | --- |
+| Local OCR | `rapidocr==3.10.1`, `onnxruntime==1.32.0` |
+| Online speech | `edge-tts==7.4.2` |
+| Offline translation runtime | `argostranslate>=1.9` |
+
+In the Tk window, **Settings** lists these three groups with their
+descriptions, package requirements and **Installed** / **Not installed**
+status. Feature checkboxes are unchecked by default and no feature is
+downloaded automatically. Selecting groups and clicking **Install selected**
+runs the installation in the background, reports progress and the final
+result, and refreshes the statuses and backend hint. Closing the dialog while
+an install finishes is safe; late UI callbacks are ignored.
+
+The bundled `pip` is called in-process through its CLI API with `--target` and
+`--only-binary=:all:`; the app never runs `sys.executable -m pip` and never
+builds source distributions inside the application process. Packages are
+installed into a persistent per-user directory:
+
+- **Linux:** `$XDG_DATA_HOME/trio-translate/optional-packages` (default
+  `~/.local/share/trio-translate/optional-packages`)
+- **Windows:** `%APPDATA%\trio-translate\optional-packages`
+- **macOS:** `~/Library/Application Support/trio-translate/optional-packages`
+
+That directory is added to `sys.path` early during startup in `launch.py`.
+On Windows, directories inside it that contain DLLs/`.pyd` files are
+registered with `os.add_dll_directory` (with handles kept alive) so ONNX
+Runtime and other extension modules can load. Installation requires network
+access to the Python package index (PyPI by default; standard pip/proxy
+configuration applies). If installation fails, Trio shows the pip error and
+keeps the previous optional-package directory and `settings.toml` untouched.
+Only package-download traffic is sent to the package index; translation text,
+selections and settings are not sent to pip.
+
+The stable installer API is in `optional_packages.py`: `list_features`,
+`is_feature_installed`, `installed_features`, `activate_dependency_path` and
+`install_features` (safe to call from a background thread, returning an
+`InstallResult` with `success`, `message` and the installed/failed feature
+names).
+
+Installing the **Offline translation runtime** installs only `argostranslate`.
+It does **not** install or download Argos language models. Adding a language
+model remains a separate explicit step using Argos's tools or an
+`.argosmodel` file; Trio never downloads language models automatically. OCR
+runs locally on the device after its packages are installed. Online speech
+sends text to Microsoft Edge voices only when you click **Speak** (or press a
+speaker shortcut); playback may still need an audio player (`ffplay`, `afplay`
+or `TRIO_AUDIO_PLAYER`).
 
 ## Install from a clean user environment
 
@@ -91,8 +147,9 @@ What it installs:
   `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\trio-translate-service.cmd`.
   Launch from the Start Menu.
 
-Existing settings, hotkey bindings, cache, optional tools and other files in
-Trio's user directories are never overwritten by installation. A new
+Existing settings, hotkey bindings, cache, optional tools, runtime-installed
+optional packages and other files in Trio's user directories are never
+overwritten by installation. A new
 `settings.toml` is only written when one does not already exist, with an empty
 proxy (direct connection) and the platform's default `[hotkeys]`. Unrelated
 files at launcher, desktop-entry, startup or app-bundle locations are left
@@ -181,9 +238,10 @@ newer build is available. The updater:
    after it starts.)
 
 The installed app replaces only its own app folder and launchers. Settings
-(including `[hotkeys]`), cache, tools, downloaded language models, and other
-user-directory contents are kept. A running app is never overwritten in
-place; the swap happens after the app process exits.
+(including `[hotkeys]`), cache, tools, runtime-installed optional packages,
+downloaded language models, and other user-directory contents are kept. A
+running app is never overwritten in place; the swap happens after the app
+process exits.
 
 Run from a source checkout, the update dialog still checks and displays
 versions, but one-click installation is disabled with a message explaining
@@ -227,6 +285,14 @@ commands above; they replace the installed app while preserving user data.
   `trio-translate --invoke`, `--selection` and `--screen`. Packaged builds
   always use the Tk window, including on Linux; GTK is only an optional source
   front end on Linux.
+  In Tk, the **Settings** dialog edits and records the three bindings. On
+  Windows, saving hotkeys ensures the single-instance background shortcut
+  service is running and that service safely reloads the saved settings and
+  re-registers the hotkeys without force-killing processes; failures are shown
+  in the UI and logged to the per-user `service.log`. On macOS and Linux/X11,
+  restart the background shortcut service (or log out/in) after saving. On
+  niri, the dialog writes `settings.toml` only and does not update
+  `config.kdl`; run `install.py` again to regenerate the binds.
 - **Windows:** elevated applications block synthetic `Ctrl+C` for selection
   translation; copy and paste manually in that case. Windows x86_64 is the
   only packaged Windows target. The `--install`/`--uninstall` integration and
@@ -322,10 +388,11 @@ close all Trio windows and run the uninstall again.
 - Windows: the launcher cmd, the owned startup cmd, the owned Start Menu
   shortcut and `%LOCALAPPDATA%\Programs\TrioTranslate\app`.
 
-Settings (`settings.toml`), hotkeys, cache, optional tools, Argos language
-models and other files under the user data directories are intentionally
-kept. Unrelated files with the same names or locations are never deleted.
-Source checkouts continue to use `python install.py --uninstall`.
+Settings (`settings.toml`), hotkeys, cache, optional tools, runtime-installed
+optional packages, Argos language models and other files under the user data
+directories are intentionally kept. Unrelated files with the same names or
+locations are never deleted. Source checkouts continue to use
+`python install.py --uninstall`.
 
 ## Maintainer build and release process
 

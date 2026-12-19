@@ -237,6 +237,12 @@ def _configured_proxy(path):
     return value if isinstance(value, str) else ""
 
 
+def configured_proxy(path=None):
+    """Return only the proxy explicitly stored in settings.toml."""
+    target = Path(path) if path is not None else SETTINGS
+    return _configured_proxy(target)
+
+
 def update_setting(key, value, path=None):
     """Validate one option, persist it and return the updated Settings."""
     target = Path(path) if path is not None else SETTINGS
@@ -437,9 +443,11 @@ def _load_argos():
         import argostranslate.translate as argos_translate
     except (ImportError, OSError):
         raise TranslationError(
-            "Local translation needs the optional Argos Translate package. Install it with "
-            "`pip install argostranslate`, add a language model, then try again. "
-            "Trio never downloads models automatically."
+            "Local translation needs the optional Argos Translate package. Install the "
+            "Offline translation runtime feature in Trio's optional-feature installer "
+            "(packaged builds), or run `pip install argostranslate` in a source checkout. "
+            "The runtime does not include a language model: add one separately with Argos, "
+            "then try again. Trio never downloads models automatically."
         ) from None
     return argos_translate
 

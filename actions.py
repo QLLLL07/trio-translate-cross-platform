@@ -162,6 +162,18 @@ _CF_UNICODETEXT = 13
 _CF_TEXT = 1
 _GMEM_MOVEABLE = 0x0002
 _KEYEVENTF_KEYUP = 0x0002
+# Virtual keys for every modifier that can contaminate a synthetic Ctrl+C.
+# Include both left/right keys and the generic aliases.
+_WINDOWS_MODIFIER_KEYS = (
+    0x10, 0x11, 0x12,  # VK_SHIFT, VK_CONTROL, VK_MENU (Alt)
+    0x5B, 0x5C,        # VK_LWIN, VK_RWIN
+    0xA0, 0xA1,        # VK_LSHIFT, VK_RSHIFT
+    0xA2, 0xA3,        # VK_LCONTROL, VK_RCONTROL
+    0xA4, 0xA5,        # VK_LMENU, VK_RMENU
+)
+_WINDOWS_RELEASE_TIMEOUT = 1.5
+_WINDOWS_RELEASE_POLL = 0.01
+_WINDOWS_RELEASE_SETTLE = 0.05
 
 
 def _windows_open_clipboard(user32, kernel32, attempts=15):
@@ -276,6 +288,49 @@ def _windows_clipboard_sequence():
         return None
 
 
+def _windows_modifier_keys_down():
+    """Return True when Ctrl, Alt, Shift or Win is currently held down.
+
+    GetAsyncKeyState returns a 16-bit SHORT whose high bit (0x8000) reports
+    whether the key is down.  Declaring argtypes/restype explicitly keeps the
+    signed result intact and avoids misreading the high bit on 64-bit Python.
+    """
+    import ctypes
+    try:
+        user32 = ctypes.windll.user32
+    except AttributeError:
+        return False  # Non-Windows test hosts mock these helpers.
+    get_async_key_state = user32.GetAsyncKeyState
+    get_async_key_state.argtypes = [ctypes.c_int]
+    get_async_key_state.restype = ctypes.c_short
+    return any(
+        get_async_key_state(vk) & 0x8000
+        for vk in _WINDOWS_MODIFIER_KEYS
+    )
+
+
+def _windows_wait_for_modifier_release():
+    """Wait, with a strict timeout, until shortcut modifiers are released.
+
+    A hotkey event fires while the user is still holding its modifiers, so an
+    immediate synthetic Ctrl+C would be delivered as Ctrl+Alt+Shift+C.  Direct
+    --selection calls have no modifiers down and return immediately.  On
+    timeout no copy is attempted and the clipboard is left untouched.
+    """
+    if not _windows_modifier_keys_down():
+        return
+    deadline = time.time() + _WINDOWS_RELEASE_TIMEOUT
+    while _windows_modifier_keys_down():
+        if time.time() >= deadline:
+            raise ActionError(
+                "The Ctrl, Alt, Shift or Windows key is still held down. "
+                "Release the shortcut keys and try again.")
+        time.sleep(_WINDOWS_RELEASE_POLL)
+    # Give the foreground app a moment to process the key-up messages before
+    # injecting Ctrl+C.
+    time.sleep(_WINDOWS_RELEASE_SETTLE)
+
+
 def _windows_send_copy():
     import ctypes
     import ctypes.wintypes as wintypes
@@ -294,6 +349,7 @@ def _windows_send_copy():
 
 
 def _capture_windows_selection():
+    _windows_wait_for_modifier_release()
     try:
         had_text, old_text = _windows_clipboard_snapshot()
     except Exception as error:
