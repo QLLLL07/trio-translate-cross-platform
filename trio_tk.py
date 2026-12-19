@@ -1655,6 +1655,22 @@ def main(argv=None):
             "Tk is not available in this Python installation. On Linux install "
             "python3-tk; on Windows/macOS reinstall Python with Tcl/Tk support."
         )
+
+    # Creating a Tk root can briefly become the foreground window on Windows.
+    # When a selection action starts a fresh process, capture the selected text
+    # before Tk is initialized so the synthetic copy still reaches the app that
+    # currently owns focus.  Existing instances keep using selection_action(),
+    # which already captures before presenting the window.
+    startup_selection = None
+    startup_selection_error = None
+    if action == "selection" and sys.platform in ("win32", "darwin"):
+        try:
+            startup_selection = actions.capture_selected_text()
+        except actions.ActionError as error:
+            startup_selection_error = str(error)
+        except Exception as error:
+            startup_selection_error = f"Couldn't capture selected text: {error}"
+
     enable_windows_dpi_awareness()
     try:
         root = tk.Tk()
@@ -1681,7 +1697,20 @@ def main(argv=None):
             root.withdraw()
             root.after(120, lambda: app.capture(startup=True))
         elif action == "selection":
-            root.after(120, lambda: app.handle_action("selection", startup=True))
+            if startup_selection is not None:
+                def apply_startup_selection():
+                    app.present()
+                    app.fill(startup_selection.strip(), submit=True)
+
+                root.after(0, apply_startup_selection)
+            elif startup_selection_error is not None:
+                def show_startup_selection_error():
+                    app.present()
+                    app.notice(startup_selection_error, "alert")
+
+                root.after(0, show_startup_selection_error)
+            else:
+                root.after(120, lambda: app.handle_action("selection", startup=True))
         else:
             app.input.focus_set()
         root.mainloop()
